@@ -25,17 +25,17 @@
 - Add OAuth Dynamic Registration for:
   - accounts
   - apps
-
-### IDP On-Going
-
 - Update serial to big serial for scalability support
 
-### IDP Todo
+### IDP On-Going
 
 - OAuth Client ID Metadata Document
 - User authentication for each app type:
   - web (including public SPA clients and service clients using client_credentials or JWT bearer grants)
   - native
+
+### IDP Todo
+
 - Custom External Providers
 - Account key generation
 - Add Passkey (WebAuthn) support

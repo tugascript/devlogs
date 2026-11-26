@@ -26,6 +26,7 @@ const (
 
 	refreshCookieSuffix = "_rt"
 
+	grantTypePassword          string = "password"
 	grantTypeRefresh           string = "refresh_token"
 	grantTypeAuthorization     string = "authorization_code"
 	grantTypeClientCredentials string = "client_credentials"
