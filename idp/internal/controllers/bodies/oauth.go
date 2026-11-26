@@ -6,3 +6,9 @@ type OAuthCodeLoginBody struct {
 	Code         string `json:"code" validate:"required,min=1"`
 	CodeVerifier string `json:"code_verifier" validate:"required,min=1"`
 }
+
+type UserOAuthPasswordBody struct {
+	GrantType       string `json:"grant_type" validate:"required,eq=password"`
+	UsernameOrEmail string `json:"username_or_email" validate:"required,min=3,max=255"`
+	Password        string `json:"password" validate:"required,min=1"`
+}
