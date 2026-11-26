@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/tugascript/devlogs/idp/internal/controllers/bodies"
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/tokens"
 
@@ -134,6 +135,84 @@ func (c *Controllers) AppOAuthImplicitAuthorization(ctx fiber.Ctx) error {
 	return ctx.Redirect().Status(fiber.StatusFound).To(callback.String())
 }
 
+func (c *Controllers) userPasswordToken(ctx fiber.Ctx, requestID string) error {
+	logger := c.buildLogger(requestID, usersOAuthLocation, "userPasswordToken")
+
+	accountUsername, accountID, serviceErr := getHostAccount(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	appClaims, serviceErr := getAppClaims(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+	}
+
+	body := bodies.UserOAuthPasswordBody{
+		GrantType:       ctx.FormValue("grant_type"),
+		UsernameOrEmail: ctx.FormValue("username_or_email"),
+		Password:        ctx.FormValue("password"),
+	}
+	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	authDTO, serviceErr := c.services.LoginUser(ctx.Context(), services.LoginUserOptions{
+		RequestID:       requestID,
+		AccountID:       accountID,
+		AccountUsername: accountUsername,
+		AppClientID:     appClaims.ClientID,
+		AppVersion:      appClaims.Version,
+		UsernameOrEmail: body.UsernameOrEmail,
+		Password:        body.Password,
+	})
+	if serviceErr != nil {
+		return oauthErrorResponseMapper(logger, ctx, serviceErr)
+	}
+
+	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
+	logResponse(logger, ctx, fiber.StatusOK)
+	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
+}
+
+func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
+	logger := c.buildLogger(requestID, usersOAuthLocation, "userRefreshToken")
+
+	accountUsername, accountID, serviceErr := getHostAccount(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	appClaims, serviceErr := getAppClaims(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+	}
+
+	body := bodies.GrantRefreshTokenBody{
+		GrantType:    ctx.FormValue("grant_type"),
+		RefreshToken: ctx.FormValue("refresh_token"),
+	}
+	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	authDTO, serviceErr := c.services.RefreshUserAccess(ctx.Context(), services.RefreshUserAccessOptions{
+		RequestID:       requestID,
+		AccountID:       accountID,
+		AccountUsername: accountUsername,
+		AppClientID:     appClaims.ClientID,
+		AppVersion:      appClaims.Version,
+		Token:           body.RefreshToken,
+	})
+	if serviceErr != nil {
+		return oauthErrorResponseMapper(logger, ctx, serviceErr)
+	}
+
+	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
+	logResponse(logger, ctx, fiber.StatusOK)
+	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
+}
+
 func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {
 	requestID := getRequestID(ctx)
 	logger := c.buildLogger(requestID, usersOAuthLocation, "UsersOAuthToken")
@@ -145,8 +224,12 @@ func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {
 
 	grantType := ctx.FormValue("grant_type")
 	switch grantType {
-
+	case grantTypePassword:
+		return c.userPasswordToken(ctx, requestID)
+	case grantTypeRefresh:
+		return c.userRefreshToken(ctx, requestID)
+	default:
+		logger.WarnContext(ctx.Context(), "Unsupported grant_type", "grantType", grantType)
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorUnsupportedGrantType)
 	}
-
-	return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 }
