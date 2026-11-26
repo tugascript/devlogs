@@ -133,3 +133,20 @@ func (c *Controllers) AppOAuthImplicitAuthorization(ctx fiber.Ctx) error {
 	logResponse(logger, ctx, fiber.StatusFound)
 	return ctx.Redirect().Status(fiber.StatusFound).To(callback.String())
 }
+
+func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {
+	requestID := getRequestID(ctx)
+	logger := c.buildLogger(requestID, usersOAuthLocation, "UsersOAuthToken")
+	logRequest(logger, ctx)
+
+	if ctx.Get(fiber.HeaderContentType) != "application/x-www-form-urlencoded" {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	grantType := ctx.FormValue("grant_type")
+	switch grantType {
+
+	}
+
+	return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+}
