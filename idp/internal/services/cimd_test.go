@@ -10,11 +10,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tugascript/devlogs/idp/internal/exceptions"
 )
 
 type cimdRoundTripper func(*http.Request) (*http.Response, error)
@@ -74,6 +77,37 @@ func TestFetchCIMDRejectsBadResponses(t *testing.T) {
 			_, err := fetchCIMDClientMetadata(context.Background(), clientID, cimdTestHTTPClient(tt.status, tt.contentType, "", tt.body))
 			if err == nil || !errors.Is(err, errInvalidCIMD) {
 				t.Fatalf("expected invalid CIMD error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveCIMDClient_InvalidClientID(t *testing.T) {
+	s := &Services{
+		logger: slog.Default(),
+	}
+	tests := []struct {
+		name     string
+		clientID string
+	}{
+		{"empty", ""},
+		{"not a url", "not-a-url"},
+		{"relative path", "/path/to/client.json"},
+		{"missing scheme", "client.example/client.json"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := s.ResolveCIMDClient(context.Background(), ResolveCIMDClientOptions{
+				ClientID: tt.clientID,
+			})
+			if err == nil {
+				t.Fatal("expected error for invalid client ID")
+			}
+			if err.Code != exceptions.CodeNotFound {
+				t.Fatalf("expected CodeNotFound, got %s", err.Code)
+			}
+			if err.Message != "Client ID is not a remote identifier" {
+				t.Fatalf("expected 'Client ID is not a remote identifier', got %q", err.Message)
 			}
 		})
 	}

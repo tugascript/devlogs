@@ -27,6 +27,8 @@ import (
 )
 
 const (
+	cimdLocation string = "cimd"
+
 	cimdMaxDocumentBytes = 5 * 1024
 	cimdFetchTimeout     = 5 * time.Second
 	cimdDefaultCacheTTL  = 5 * time.Minute
@@ -34,32 +36,46 @@ const (
 )
 
 var errInvalidCIMD = errors.New("invalid client ID metadata document")
+var errNotRemoteClient = errors.New("client ID is not a remote identifier")
 
 type CIMDClientMetadata = dtos.CIMDClientMetadata
+
+type ResolveCIMDClientOptions struct {
+	RequestID string
+	ClientID  string
+}
 
 // ResolveCIMDClient resolves a CIMD client ID, using the shared cache for
 // successful documents only. Callers must first give registered client IDs
 // precedence, since CIMD is the fallback registration mechanism.
-func (s *Services) ResolveCIMDClient(ctx context.Context, clientID string) (CIMDClientMetadata, *exceptions.ServiceError) {
-	if _, err := parseCIMDURL(clientID); err != nil {
+func (s *Services) ResolveCIMDClient(ctx context.Context, opts ResolveCIMDClientOptions) (CIMDClientMetadata, *exceptions.ServiceError) {
+	logger := s.buildLogger(opts.RequestID, cimdLocation, "ResolveCIMDClient")
+	if !utils.IsValidURL(opts.ClientID) {
+		return CIMDClientMetadata{}, exceptions.NewError(exceptions.CodeNotFound, "Client ID is not a remote identifier")
+	}
+	if _, err := parseCIMDURL(opts.ClientID); err != nil {
+		logger.WarnContext(ctx, "Failed to parse CIMD URL", "error", err)
 		return CIMDClientMetadata{}, exceptions.NewValidationError("Invalid CIMD client_id")
 	}
-	metadata, err := s.cache.GetCIMDMetadata(ctx, clientID)
+	metadata, err := s.cache.GetCIMDMetadata(ctx, opts.ClientID)
 	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to get CIMD metadata from cache", "clientID", opts.ClientID, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewInternalServerError()
 	}
 	if metadata != nil {
-		if err := validateCIMDMetadata(clientID, *metadata); err != nil {
+		if err := validateCIMDMetadata(opts.ClientID, *metadata); err != nil {
 			return CIMDClientMetadata{}, exceptions.NewValidationError("Invalid client metadata")
 		}
 		return *metadata, nil
 	}
 
-	result, err := fetchCIMDClientMetadata(ctx, clientID, newCIMDHTTPClient())
+	result, err := fetchCIMDClientMetadata(ctx, opts.ClientID, newCIMDHTTPClient())
 	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to fetch CIMD client metadata", "clientID", opts.ClientID, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewValidationError("Unable to resolve client metadata")
 	}
-	if err := s.cache.SetCIMDMetadata(ctx, clientID, result.Metadata, result.CacheTTL); err != nil {
+	if err := s.cache.SetCIMDMetadata(ctx, opts.ClientID, result.Metadata, result.CacheTTL); err != nil {
+		s.logger.ErrorContext(ctx, "failed to set CIMD metadata in cache", "clientID", opts.ClientID, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewInternalServerError()
 	}
 	return result.Metadata, nil
