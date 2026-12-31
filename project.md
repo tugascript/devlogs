@@ -1,6 +1,6 @@
 # DevLogs: Delivery Plan
 
-Last aligned with the codebase, [`PROJECT_STATE.md`](PROJECT_STATE.md), and [`README.md`](README.md) on **31 December 2026** (`master` at `0379d7d`).
+Last aligned with the codebase, [`PROJECT_STATE.md`](PROJECT_STATE.md), and [`README.md`](README.md) on **31 December 2026** (`tugascript/oauth-client-id-metadata-document`, based on `master` `742a986`).
 For what is implemented right now, see [`PROJECT_STATE.md`](PROJECT_STATE.md).
 
 ## Product objective
@@ -29,9 +29,11 @@ Build an open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 /
 - [x] OAuth Dynamic Client Registration for accounts and apps (RFC 7591 / RFC 7592)
 - [x] Implicit ID token flow (`3809b5d`)
 - [x] Update serial IDs from `int32` to `int64` (`bigserial`, `0379d7d`)
+- [x] OAuth Client ID Metadata Document (CIMD) resolution, discovery, authorization validation, and `private_key_jwt` / `none` token auth
+- [x] User OAuth `authorization_code` start, callback, and token exchange (registered apps + CIMD fallback with bidirectional state/code context binding)
 
 #### On-going
-- [ ] OAuth Client ID Metadata Document (CIMD) and user authorization-code exchange *(in progress on `tugascript/oauth-client-id-metadata-document`, not yet on `master`)*
+- None
 
 #### Todo
 - [ ] User authentication for each app type:
@@ -52,13 +54,13 @@ Build an open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 /
 
 #### Done
 - [x] Basic email queue (Valkey/Redis pub/sub + SMTP delivery + graceful shutdown)
+- [x] Align Go version in `mailer/go.mod` with `idp/go.mod` (`go 1.26.7`)
 
 #### On-going
 - None
 
 #### Todo
 - [ ] Add unit tests under `mailer/internal/...`
-- [ ] Align Go version in `mailer/go.mod` with `idp/go.mod`
 - [ ] Change queue transport from Redis/Valkey pub/sub to RabbitMQ
 - [ ] Use templates instead of full email bodies
 
