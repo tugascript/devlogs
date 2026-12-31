@@ -37,3 +37,7 @@ keys
 # Docker data
 postgres_data/
 openbao_data/
+
+# Worktrees and local agent config
+.tree/
+skills/
