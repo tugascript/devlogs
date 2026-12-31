@@ -42,7 +42,7 @@ Build an open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 /
 - [ ] Passkey (WebAuthn) support
 - [ ] Dynamic OIDC configs
 - [ ] Account-scoped rate limiting (`server/server.go` TODO) and separated global vs app routes (`server/routes.go` TODO)
-- [ ] Clean up unused legacy KEK/DEK cache TTL fields in `idp/internal/config/config.go`
+- [ ] Fix 0-TTL distributed KEK/DEK cache behavior in `idp/internal/config/config.go` (either restore explicit TTL env vars or remove `cache/{kek,dek}.go` and their service callers together)
 - [ ] Separate signing, encryption, and decryption into a standalone KMS service
 
 #### Extra human review required
@@ -105,7 +105,7 @@ Build an open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 /
 Account tenancy is resolved via `HostMiddleware` and `HostAwareRoute`, paired with account-scoped SQL queries.
 
 ### Cryptographic hygiene over secret caching
-OpenBao Transit manages KEKs (AppRole in `production`, dev token locally). Local KEK/DEK caches are intentionally removed, and sensitive byte slices / ES256 private keys are wiped immediately after use (`utils.WipeBytes`, `utils.WipeES256PrivateKey`).
+OpenBao Transit manages KEKs (AppRole in `production`, dev token locally). In-process plaintext KEK/DEK caches are removed, and sensitive byte slices / ES256 private keys are wiped immediately after use (`utils.WipeBytes`, `utils.WipeES256PrivateKey`).
 
 ### Schema & code generation discipline
 `idp/initial_schema.dbml` is the schema source driving migrations in `idp/internal/providers/database/migrations/`. SQL queries live in `idp/internal/providers/database/queries/*.sql` and compile to Go via `sqlc` (`make -C idp sqlc`). Serial IDs use `int64` (`bigserial`).

@@ -38,7 +38,7 @@ The core `idp/` API covers multi-tenant accounts and standard authentication, re
 
 - **Accounts & standard auth**: registration, login, session management, whitelisted refresh tokens with grants, multiple 2FA/TOTP types, account HMAC secrets, external OAuth provider configuration (GitHub, Google, Facebook, Apple, Microsoft — optional via env vars).
 - **Account credentials & M2M auth**: multiple secrets/keys per credential, `client_credentials` and `urn:ietf:params:oauth:grant-type:jwt-bearer` grants.
-- **Cryptography & key management**: OpenBao Transit KEK integration (AppRole auth when `ENV=production`, dev token otherwise), envelope-encrypted DEKs, KEK rotation and DEK re-encryption, JWK generation/storage, TOTP support, and explicit in-memory wiping (`utils.WipeBytes` / `utils.WipeES256PrivateKey`). Local KEK/DEK caches have been removed.
+- **Cryptography & key management**: OpenBao Transit KEK integration (AppRole auth when `ENV=production`, dev token otherwise), envelope-encrypted DEKs, KEK rotation and DEK re-encryption, JWK generation/storage, TOTP support, and explicit in-memory wiping (`utils.WipeBytes` / `utils.WipeES256PrivateKey`). In-process local plaintext KEK/DEK caches were removed; Valkey still caches KEK UUIDs (`cache/kek.go`) and encrypted DEK ciphertexts (`cache/dek.go`).
 - **Applications**: `web` and `native` app creation and management, app designs, app secrets and keys.
 - **OAuth 2.0 / OIDC**: JWKS endpoints, OIDC config & well-known discovery endpoints, implicit ID token flow (`3809b5d`), Dynamic Client Registration (RFC 7591 / RFC 7592) for accounts and apps including domain verification, initial access tokens (IATs), and software statements.
 - **Users & app users**: foundational user/app-user controllers, services, and SQL queries.
@@ -68,8 +68,8 @@ The core `idp/` API covers multi-tenant accounts and standard authentication, re
 - **Known code TODOs / hygiene**:
   - `idp/internal/server/server.go`: rate limiter has `TODO: fix this to be account based` (currently global), and CORS defaults to `AllowOrigins: ["*"]` with `AllowCredentials: false`.
   - `idp/internal/server/routes.go`: `TODO: separate global and app routes`.
-  - `idp/internal/config/config.go`: still passes zero-value legacy map lookups (`KEK_CACHE_TTL_SEC`, `DECRYPT_DEK_CACHE_TTL_SEC`, `ENCRYPT_DEK_CACHE_TTL_SEC`) into `NewDistributedCache` after local/distributed KEK & DEK cache removal.
-  - `mailer/` currently has **0 test files**, targets `go 1.23.4` (while `idp/` targets `go 1.26.7`), uses Redis/Valkey pub/sub (not yet RabbitMQ), and sends full email bodies (not yet templates).
+  - `idp/internal/providers/cache/{kek,dek}.go` is still called by `services/{keks,deks}.go` to cache KEK UUIDs and encrypted DEK ciphertexts in Valkey, while `idp/internal/config/config.go` omits `KEK_CACHE_TTL_SEC`, `DECRYPT_DEK_CACHE_TTL_SEC`, and `ENCRYPT_DEK_CACHE_TTL_SEC` from `variables`/`numerics`, causing `NewDistributedCache` to pass `0` (non-expiring TTL in Valkey).
+  - `mailer/` currently has **0 test files**, targets `go 1.23.4` (while `idp/` targets `go 1.26.7`), uses Redis/Valkey pub/sub (not yet RabbitMQ), sends full email bodies (not yet templates), and has a pre-existing argument swap in `mailer/cmd/service/main.go` calling `email.NewMail(username, password, port, host, name)` with `(Host, Port)` reversed.
   - `idp/internal/exceptions/services.go` spells `ServicErrorWithFields` (missing `e`); preserve existing symbol unless refactoring separately.
 - **Missing modules**: `kms/` and `scripts/` (cleanup/bootstrap scripts) do not exist yet.
 
