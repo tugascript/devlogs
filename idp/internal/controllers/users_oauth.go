@@ -14,6 +14,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/tugascript/devlogs/idp/internal/controllers/bodies"
+	"github.com/tugascript/devlogs/idp/internal/controllers/params"
 	"github.com/tugascript/devlogs/idp/internal/controllers/paths"
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/tokens"
@@ -234,14 +235,78 @@ func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
 }
 
+func (c *Controllers) UsersOAuthAuth(ctx fiber.Ctx) error {
+	requestID := getRequestID(ctx)
+	logger := c.buildLogger(requestID, usersOAuthLocation, "UsersOAuthAuth")
+	logRequest(logger, ctx)
+
+	switch ctx.Query("response_type") {
+	case "id_token":
+		return c.AppOAuthImplicitAuthorization(ctx)
+	case "code":
+		return c.userOAuthAuthorizationCodeURL(ctx, requestID)
+	default:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorUnsupportedResponseType)
+	}
+}
+
+func (c *Controllers) userOAuthAuthorizationCodeURL(ctx fiber.Ctx, requestID string) error {
+	logger := c.buildLogger(requestID, usersOAuthLocation, "userOAuthAuthorizationCodeURL")
+
+	accountUsername, accountID, serviceErr := getHostAccount(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	qPrms := params.UserOAuthQueryParams{
+		ClientID:        ctx.Query("client_id"),
+		Provider:        ctx.Query("provider"),
+		ResponseType:    ctx.Query("response_type"),
+		RedirectURI:     ctx.Query("redirect_uri"),
+		Challenge:       ctx.Query("code_challenge"),
+		ChallengeMethod: ctx.Query("code_challenge_method"),
+		State:           ctx.Query("state"),
+	}
+	// Never redirect on invalid params since redirect_uri is not yet validated.
+	if err := c.validate.StructCtx(ctx.Context(), qPrms); err != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	oauthURL, serviceErr := c.services.UserOAuthURL(ctx.Context(), services.UserOAuthURLOptions{
+		RequestID:           requestID,
+		AccountID:           accountID,
+		AccountUsername:     accountUsername,
+		ClientID:            qPrms.ClientID,
+		Provider:            qPrms.Provider,
+		RedirectURI:         qPrms.RedirectURI,
+		ProviderRedirectURL: formatAccountRedirectURL(c.backendDomain, qPrms.Provider),
+		Challenge:           qPrms.Challenge,
+		ChallengeMethod:     qPrms.ChallengeMethod,
+		State:               qPrms.State,
+	})
+	if serviceErr != nil {
+		if serviceErr.Code == exceptions.OAuthErrorInvalidRedirectURI {
+			return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRedirectURI, serviceErr.Message)
+		}
+		return oauthErrorResponseMapper(logger, ctx, serviceErr)
+	}
+
+	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
+	logResponse(logger, ctx, fiber.StatusFound)
+	return ctx.Redirect().Status(fiber.StatusFound).To(oauthURL)
+}
+
 func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string) error {
 	logger := c.buildLogger(requestID, usersOAuthLocation, "userAuthorizationCodeToken")
 
-	body := bodies.OAuthCodeLoginBody{
-		ClientID:     ctx.FormValue("client_id"),
-		GrantType:    ctx.FormValue("grant_type"),
-		Code:         ctx.FormValue("code"),
-		CodeVerifier: ctx.FormValue("code_verifier"),
+	body := bodies.UserOAuthCodeLoginBody{
+		ClientID:            ctx.FormValue("client_id"),
+		GrantType:           ctx.FormValue("grant_type"),
+		Code:                ctx.FormValue("code"),
+		CodeVerifier:        ctx.FormValue("code_verifier"),
+		RedirectURI:         ctx.FormValue("redirect_uri"),
+		ClientAssertionType: ctx.FormValue("client_assertion_type"),
+		ClientAssertion:     ctx.FormValue("client_assertion"),
 	}
 	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
@@ -252,23 +317,29 @@ func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 
-	appClaims, serviceErr := getAppClaims(ctx)
-	if serviceErr != nil {
-		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+	appClaims, appErr := getAppClaims(ctx)
+	hasAppClaims := appErr == nil
+	if hasAppClaims && body.ClientID != appClaims.ClientID {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
 	}
 
 	authDTO, servicesErr := c.services.OAuthLoginUser(
-		ctx,
+		ctx.Context(),
 		services.OAuthLoginUserOptions{
-			RequestID:         requestID,
-			Code:              body.Code,
-			ChallengeVerifier: body.CodeVerifier,
-			AccountID:         accountID,
-			AccountUsername:   accountUsername,
-			AppClientID:       body.ClientID,
-			AppVersion:        appClaims.Version,
-			IPAddress:         ctx.IP(),
-			UserAgent:         ctx.Get(fiber.HeaderUserAgent),
+			RequestID:           requestID,
+			Code:                body.Code,
+			ChallengeVerifier:   body.CodeVerifier,
+			AccountID:           accountID,
+			AccountUsername:     accountUsername,
+			AppClientID:         body.ClientID,
+			AppVersion:          appClaims.Version,
+			HasAppClaims:        hasAppClaims,
+			RedirectURI:         body.RedirectURI,
+			ClientAssertionType: body.ClientAssertionType,
+			ClientAssertion:     body.ClientAssertion,
+			BackendDomain:       c.backendDomain,
+			IPAddress:           ctx.IP(),
+			UserAgent:           ctx.Get(fiber.HeaderUserAgent),
 		},
 	)
 	if servicesErr != nil {

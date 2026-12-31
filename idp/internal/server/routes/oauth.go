@@ -23,13 +23,13 @@ func (r *Routes) OAuthRoutes(app *fiber.App) {
 	router.Post(
 		paths.OAuthToken,
 		r.controllers.HostMiddleware,
-		HostAwareRoute(nextHandler, r.controllers.AppAccessClaimsMiddleware),
+		HostAwareRoute(nextHandler, r.controllers.AppAccessClaimsOptionalMiddleware),
 		HostAwareRoute(r.controllers.AccountOAuthToken, r.controllers.UsersOAuthToken),
 	)
 	router.Get(
 		paths.OAuthAuth,
 		r.controllers.HostMiddleware,
-		HostAwareRoute(r.controllers.AccountOAuthURL, r.controllers.AppOAuthImplicitAuthorization),
+		HostAwareRoute(r.controllers.AccountOAuthURL, r.controllers.UsersOAuthAuth),
 	)
 
 	// OAuth2 Callbacks
