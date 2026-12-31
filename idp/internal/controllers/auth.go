@@ -24,6 +24,7 @@ func (c *Controllers) saveAccountRefreshCookie(ctx fiber.Ctx, token string) {
 		Name:     c.cookieName + refreshCookieSuffix,
 		Value:    token,
 		Path:     paths.V1,
+		Domain:   c.backendDomain,
 		HTTPOnly: true,
 		SameSite: fiber.CookieSameSiteNoneMode,
 		Secure:   true,
