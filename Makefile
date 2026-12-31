@@ -9,37 +9,12 @@ BRANCH := $(BRANCH_ARG)
 endif
 FORCE ?=
 TREE_ROOT := .tree
-REMOVE_FLAGS := $(if $(filter-out 0 false no,$(FORCE)),--force,)
-COMPOSE ?= $(shell if command -v podman >/dev/null 2>&1; then echo "podman compose"; elif docker compose version >/dev/null 2>&1; then echo "docker compose"; else echo "docker-compose"; fi)
+REMOVE_FLAGS := $(if $(filter 1 true yes TRUE YES,$(FORCE)),--force,)
+COMPOSE ?= $(shell if command -v podman >/dev/null 2>&1 && (command -v podman-compose >/dev/null 2>&1 || podman compose version >/dev/null 2>&1); then echo "podman compose"; elif docker compose version >/dev/null 2>&1; then echo "docker compose"; else echo "docker-compose"; fi)
 
 export BRANCH TREE_ROOT
 
-ifneq ($(BRANCH_ARG),help)
-help:
-	@echo "Worktree targets:"
-	@echo "  make worktree <branch>              Create a worktree at .tree/<branch> (copies local .env files if present)"
-	@echo "  make worktree-rm <branch>           Remove the worktree at .tree/<branch>"
-	@echo "  make worktree-rm <branch> FORCE=1   Force-remove (discards local changes)"
-	@echo "  make worktree-list                  List all git worktrees"
-	@echo ""
-	@echo "Infrastructure targets:"
-	@echo "  make infra-up                       Start local Postgres, Valkey, OpenBao, and MailHog ($(COMPOSE))"
-	@echo "  make infra-down                     Stop local infrastructure ($(COMPOSE))"
-	@echo ""
-	@echo "Verification & build targets:"
-	@echo "  make fmt                            Format Go files in idp/ and mailer/"
-	@echo "  make fmt-check                      Fail if any Go file needs gofmt"
-	@echo "  make vet                            Run go vet across idp/ and mailer/"
-	@echo "  make test-unit                      Run fast unit tests (idp/internal/... and mailer/...)"
-	@echo "  make test-integration               Run infra-backed integration tests (idp/tests)"
-	@echo "  make build                          Compile all packages in idp/ and mailer/"
-	@echo "  make diff-check                     Run git diff --check"
-	@echo "  make check                          Run diff-check, fmt-check, vet, test-unit, and build"
-	@echo ""
-	@echo "BRANCH=<branch> still works as a fallback for worktree commands."
-endif
-
-ifneq ($(PRIMARY_GOAL)_$(BRANCH_ARG),worktree-rm_worktree)
+ifeq ($(filter worktree-rm,$(if $(BRANCH_ARG),$(PRIMARY_GOAL),)),)
 worktree:
 	@set -e; \
 	if [ -z "$$BRANCH" ]; then \
@@ -53,12 +28,17 @@ worktree:
 		printf '%s\n' "Invalid branch name: $$BRANCH" >&2; \
 		exit 1; \
 	fi; \
-	tree_path="$$TREE_ROOT/$$BRANCH"; \
+	repo_root="$$(cd -- "$$(git rev-parse --git-common-dir)/.." && pwd)"; \
+	case "$$TREE_ROOT" in \
+		/*) tree_root="$$TREE_ROOT" ;; \
+		*) tree_root="$$repo_root/$$TREE_ROOT" ;; \
+	esac; \
+	tree_path="$$tree_root/$$BRANCH"; \
 	if [ -e "$$tree_path" ]; then \
 		printf '%s\n' "Worktree path already exists: $$tree_path" >&2; \
 		exit 1; \
 	fi; \
-	mkdir -p -- "$$TREE_ROOT"; \
+	mkdir -p -- "$$tree_root"; \
 	if git show-ref --verify --quiet -- "refs/heads/$$BRANCH"; then \
 		git worktree add -- "$$tree_path" "$$BRANCH"; \
 	else \
@@ -83,20 +63,25 @@ worktree:
 			git worktree add -b "$$BRANCH" -- "$$tree_path"; \
 		fi; \
 	fi; \
-	if [ -f .gitignore ] && [ ! -e "$$tree_path/.gitignore" ]; then \
-		cp -- .gitignore "$$tree_path/.gitignore"; \
-	fi; \
-	for env_file in idp/.env mailer/.env; do \
-		if [ -f "$$env_file" ] && [ ! -e "$$tree_path/$$env_file" ]; then \
-			mkdir -p -- "$$(dirname -- "$$tree_path/$$env_file")"; \
-			cp -- "$$env_file" "$$tree_path/$$env_file"; \
-			printf '%s\n' "Copied $$env_file to $$tree_path/$$env_file"; \
+	for copy_file in .gitignore idp/.env mailer/.env; do \
+		src=""; \
+		if [ -f "$$copy_file" ]; then \
+			src="$$copy_file"; \
+		elif [ -f "$$repo_root/$$copy_file" ]; then \
+			src="$$repo_root/$$copy_file"; \
+		fi; \
+		if [ -n "$$src" ] && [ ! -e "$$tree_path/$$copy_file" ]; then \
+			mkdir -p -- "$$(dirname -- "$$tree_path/$$copy_file")"; \
+			cp -- "$$src" "$$tree_path/$$copy_file"; \
+			if [ "$$copy_file" != ".gitignore" ]; then \
+				printf '%s\n' "Copied $$copy_file to $$tree_path/$$copy_file"; \
+			fi; \
 		fi; \
 	done; \
 	printf '%s\n' "Worktree ready at $$tree_path (branch $$BRANCH checked out)"
 endif
 
-ifneq ($(PRIMARY_GOAL)_$(BRANCH_ARG),worktree_worktree-rm)
+ifeq ($(filter worktree,$(if $(BRANCH_ARG),$(PRIMARY_GOAL),)),)
 worktree-rm:
 	@set -e; \
 	if [ -z "$$BRANCH" ]; then \
@@ -110,16 +95,46 @@ worktree-rm:
 		printf '%s\n' "Invalid branch name: $$BRANCH" >&2; \
 		exit 1; \
 	fi; \
-	tree_path="$$TREE_ROOT/$$BRANCH"; \
+	repo_root="$$(cd -- "$$(git rev-parse --git-common-dir)/.." && pwd)"; \
+	case "$$TREE_ROOT" in \
+		/*) tree_root="$$TREE_ROOT" ;; \
+		*) tree_root="$$repo_root/$$TREE_ROOT" ;; \
+	esac; \
+	tree_path="$$tree_root/$$BRANCH"; \
 	git worktree remove $(REMOVE_FLAGS) -- "$$tree_path"; \
-	rmdir -p -- "$$(dirname -- "$$tree_path")" 2>/dev/null || true
+	rel_parent="$$(dirname -- "$$BRANCH")"; \
+	if [ "$$rel_parent" != "." ] && [ -d "$$tree_root" ]; then \
+		(cd -- "$$tree_root" && rmdir -p -- "$$rel_parent" 2>/dev/null || true); \
+	fi; \
+	rmdir -- "$$tree_root" 2>/dev/null || true
 endif
 
-WORKTREE_LIST_TARGETS := $(filter-out $(BRANCH_ARG),worktree-list worktrees)
-ifneq ($(WORKTREE_LIST_TARGETS),)
-$(WORKTREE_LIST_TARGETS):
+ifeq ($(BRANCH_ARG),)
+help:
+	@echo "Worktree targets:"
+	@echo "  make worktree <branch>              Create a worktree at .tree/<branch> (copies local .env files if present)"
+	@echo "  make worktree-rm <branch>           Remove the worktree at .tree/<branch>"
+	@echo "  make worktree-rm <branch> FORCE=1   Force-remove (discards local changes)"
+	@echo "  make worktree-list                  List all git worktrees"
+	@echo ""
+	@echo "Infrastructure targets:"
+	@echo "  make infra-up                       Start local Postgres, Valkey, OpenBao, and MailHog ($(COMPOSE))"
+	@echo "  make infra-down                     Stop local infrastructure ($(COMPOSE))"
+	@echo ""
+	@echo "Verification & build targets:"
+	@echo "  make fmt                            Format Go files in idp/ and mailer/"
+	@echo "  make fmt-check                      Fail if any Go file needs gofmt"
+	@echo "  make vet                            Run go vet across idp/ and mailer/"
+	@echo "  make test-unit                      Run fast unit tests (idp/internal/... and mailer/...)"
+	@echo "  make test-integration               Run infra-backed integration tests (idp/tests)"
+	@echo "  make build                          Compile all packages in idp/ and mailer/"
+	@echo "  make diff-check                     Run git diff --check (unstaged and staged)"
+	@echo "  make check                          Run diff-check, fmt-check, vet, test-unit, and build"
+	@echo ""
+	@echo "BRANCH=<branch> still works as a fallback for worktree commands."
+
+worktree-list worktrees:
 	@git worktree list
-endif
 
 infra-up:
 	$(COMPOSE) up -d
@@ -153,9 +168,10 @@ build:
 	cd mailer && go build ./...
 
 diff-check:
-	git diff --check
+	git diff --check && git diff --cached --check
 
 check: diff-check fmt-check vet test-unit build
+endif
 
 # Ignore positional branch goal so `make worktree <branch>` does not run it as a second target.
 ifneq ($(BRANCH_ARG),)
