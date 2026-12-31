@@ -1,102 +1,140 @@
-# Project Status
+# DevLogs: Delivery Plan
 
-## IDP
+Last aligned with the codebase, [`PROJECT_STATE.md`](PROJECT_STATE.md), and [`README.md`](README.md) on **31 December 2026** (`master` at `0379d7d`).
+For what is implemented right now, see [`PROJECT_STATE.md`](PROJECT_STATE.md).
 
-### IDP Done
+## Product objective
 
-- Account standard authentication
-- Multiple secrets Account Keys
-- Fix all outstanding errors
-- Accounts fix standard authentication
-- Test account standard authentication & account operations
-- Test multiple secrets account credentials
-- Account KEK openbao integration
-- Account KEK rotation & DEK re-encryption
-- Accounts m2m auth:
-  - client_credentials
-  - jwt
-- Remove Local Cache & Wipe Secrets from memory after use
-- Multiple app types creation
-  - web
-  - native
-- Add support for multiple 2FA types
-- Make refresh tokens whitelisted not blacklisted
-- Add grants to control refresh token
-- Add OAuth Dynamic Registration for:
-  - accounts
-  - apps
+Build an open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 / OIDC) with a developer-first API, strong cryptographic hygiene (OpenBao Transit KEK + envelope-encrypted DEKs + secret wiping), and clean extensibility across independent Go services (`idp/`, `mailer/`, and future `kms/` and `scripts/`).
 
-### IDP On-Going
+## Delivery roadmap
 
-- Update serial to big serial for scalability support
+### IDP (`idp/`)
 
-### IDP Todo
+#### Done
+- [x] Account standard authentication
+- [x] Multiple-secret account keys/credentials
+- [x] Fix all outstanding errors
+- [x] Accounts fix standard authentication
+- [x] Test account standard authentication & account operations
+- [x] Test multiple-secret account credentials
+- [x] Account KEK OpenBao integration
+- [x] Account KEK rotation & DEK re-encryption
+- [x] Accounts M2M auth (`client_credentials`, JWT bearer)
+- [x] Remove local cache & wipe secrets from memory after use
+- [x] Multiple app types creation (`web`, `native`)
+- [x] Support for multiple 2FA types
+- [x] Make refresh tokens whitelisted rather than blacklisted
+- [x] Add grants to control refresh tokens
+- [x] OAuth Dynamic Client Registration for accounts and apps (RFC 7591 / RFC 7592)
+- [x] Implicit ID token flow (`3809b5d`)
+- [x] Update serial IDs from `int32` to `int64` (`bigserial`, `0379d7d`)
 
-- OAuth Client ID Metadata Document
-- User authentication for each app type:
-  - web (including public SPA clients and service clients using client_credentials or JWT bearer grants)
-  - native
-- Custom External Providers
-- Account key generation
-- Add Passkey (WebAuthn) support
-- Dynamic OIDC configs
-- Separate signing, encryption, and decryption into a KMS service
+#### On-going
+- [ ] OAuth Client ID Metadata Document (CIMD) and user authorization-code exchange *(in progress on `tugascript/oauth-client-id-metadata-document`, not yet on `master`)*
 
-### IDP Section For Extra Human Review
+#### Todo
+- [ ] User authentication for each app type:
+  - [ ] `web` (including public SPA clients and service clients using `client_credentials` or JWT bearer grants)
+  - [ ] `native`
+- [ ] Custom external OAuth providers
+- [ ] Account key generation
+- [ ] Passkey (WebAuthn) support
+- [ ] Dynamic OIDC configs
+- [ ] Account-scoped rate limiting (`server/server.go` TODO) and separated global vs app routes (`server/routes.go` TODO)
+- [ ] Clean up unused legacy KEK/DEK cache TTL fields in `idp/internal/config/config.go`
+- [ ] Separate signing, encryption, and decryption into a standalone KMS service
 
-- Dynamic Registration against the OpenID and OAuth 2.0 standards.
+#### Extra human review required
+- [ ] Dynamic Registration compliance against OpenID and OAuth 2.0 standards (RFC 7591 / RFC 7592)
 
-## Mailer
+### Mailer (`mailer/`)
 
-### Mailer Done
+#### Done
+- [x] Basic email queue (Valkey/Redis pub/sub + SMTP delivery + graceful shutdown)
 
-- Basic email queue
+#### On-going
+- None
 
-### Mailer On-Going
+#### Todo
+- [ ] Add unit tests under `mailer/internal/...`
+- [ ] Align Go version in `mailer/go.mod` with `idp/go.mod`
+- [ ] Change queue transport from Redis/Valkey pub/sub to RabbitMQ
+- [ ] Use templates instead of full email bodies
 
-NONE
+### KMS (`kms/` — planned)
 
-### Mailer Todo
+#### Done
+- None
 
-- Change Queue from Redis to RabbitMQ
-- Use templates instead of full emails
+#### On-going
+- None
 
-## KMS
+#### Todo
+- [ ] Add gRPC endpoints for KMS operations
+- [ ] Add KMS mTLS authentication
+- [ ] Add SEK, DEK, KEK generation
+- [ ] Add SEK, DEK, KEK rotation
+- [ ] Add SEK, DEK, KEK revocation
+- [ ] Add SEK, DEK, KEK destruction
+- [ ] Add DEK encryption & decryption
+- [ ] Add JWKs generation & rotation
+- [ ] Add JWKs revocation & destruction
+- [ ] Add JWKs signing & verification
+- [ ] Add JWKs public key retrieval
 
-### KMS Done
+### Scripts (`scripts/` — planned)
 
-NONE
+#### Done
+- None
 
-### KMS On-Going
+#### On-going
+- None
 
-NONE
+#### Todo
+- [ ] Add a revoked tokens cleanup script
+- [ ] Add an expired JWKs cleanup script
+- [ ] Add a script to add root client JWKs for dynamic registration
 
-### KMS Todo
+## Decisions already made
 
-- Add gRPC endpoints for KMS operations
-- Add KMS mTLS authentication
-- Add SEK, DEK, KEK generation
-- Add SEK, DEK, KEK rotation
-- Add SEK, DEK, KEK revocation
-- Add SEK, DEK, KEK destruction
-- Add DEK encryption & decryption
-- Add JWKs generation & rotation
-- Add JWKs revocation & destruction
-- Add JWKs signing & verification
-- Add JWKs public key retrieval
+### Strict layered Go architecture
+`idp/` follows `server/routes -> controllers -> services -> providers` (see [`AGENTS.md`](AGENTS.md)). Controllers stay thin HTTP wrappers; business logic and transactions live in services taking named `*Options` structs and returning `*exceptions.ServiceError`; external network I/O stays outside DB transactions.
 
-## Scripts
+### Multi-tenant host-aware routing
+Account tenancy is resolved via `HostMiddleware` and `HostAwareRoute`, paired with account-scoped SQL queries.
 
-### Scripts Done
+### Cryptographic hygiene over secret caching
+OpenBao Transit manages KEKs (AppRole in `production`, dev token locally). Local KEK/DEK caches are intentionally removed, and sensitive byte slices / ES256 private keys are wiped immediately after use (`utils.WipeBytes`, `utils.WipeES256PrivateKey`).
 
-NONE
+### Schema & code generation discipline
+`idp/initial_schema.dbml` is the schema source driving migrations in `idp/internal/providers/database/migrations/`. SQL queries live in `idp/internal/providers/database/queries/*.sql` and compile to Go via `sqlc` (`make -C idp sqlc`). Serial IDs use `int64` (`bigserial`).
 
-### Scripts On-Going
+### Isolated worktrees and test DB
+Parallel human and agent work uses git worktrees under `.tree/` via the root `Makefile`. Integration tests in `idp/tests/` run against `idp_test`, never production databases.
 
-NONE
+## Verification baseline
 
-### Scripts Todo
+Run from the repository root before and after each delivery slice:
 
-- Add a revoked tokens cleanup script
-- Add a expired JWKs cleanup script
-- Add script to add root client JWKs for dynamic registration
+```sh
+make check
+```
+
+When changing `idp/` routes, auth/OAuth, SQL queries/migrations, cache, or crypto, also run against local compose infra:
+
+```sh
+make infra-up
+make -C idp migrate-test-up
+make test-integration
+```
+
+## Definition of done
+
+A change is complete when:
+
+1. Behavior and error states match existing conventions and relevant OAuth/OIDC RFCs.
+2. Layer boundaries, multi-tenant isolation, secret wiping, and transaction rules are preserved.
+3. Focused unit tests (and integration tests when relevant) cover the new behavior.
+4. `make check` passes (and `make test-integration` when local infra applies).
+5. [`PROJECT_STATE.md`](PROJECT_STATE.md), this roadmap, and `.env.example` files are updated whenever capabilities, schema, env vars, or priorities change.
