@@ -36,6 +36,8 @@ type OAuthCodeData struct {
 	AccountUsername string `json:"account_username"`
 	AppClientID     string `json:"app_client_id"`
 	AppVersion      int32  `json:"app_version"`
+	RedirectURI     string `json:"redirect_uri,omitempty"`
+	IsCIMD          bool   `json:"is_cimd,omitempty"`
 	Code            string `json:"code"`
 }
 
@@ -50,6 +52,8 @@ type GenerateOAuthCodeOptions struct {
 	AccountUsername string
 	AppClientID     string
 	AppVersion      int32
+	RedirectURI     string
+	IsCIMD          bool
 }
 
 func (c *Cache) GenerateOAuthCode(ctx context.Context, opts GenerateOAuthCodeOptions) (string, error) {
@@ -78,6 +82,8 @@ func (c *Cache) GenerateOAuthCode(ctx context.Context, opts GenerateOAuthCodeOpt
 		AccountUsername: opts.AccountUsername,
 		AppClientID:     opts.AppClientID,
 		AppVersion:      opts.AppVersion,
+		RedirectURI:     opts.RedirectURI,
+		IsCIMD:          opts.IsCIMD,
 		Code:            utils.Sha256HashHex(code),
 	}
 	val, err := json.Marshal(data)
@@ -86,7 +92,7 @@ func (c *Cache) GenerateOAuthCode(ctx context.Context, opts GenerateOAuthCodeOpt
 		return "", err
 	}
 
-	if err := c.storage.SetWithContext(ctx, key, val, c.oauthCodeTTL); err != nil {
+	if err := c.kv().SetWithContext(ctx, key, val, c.oauthCodeTTL); err != nil {
 		logger.ErrorContext(ctx, "Error caching OAuth code", "error", err)
 		return "", err
 	}
@@ -101,6 +107,8 @@ type VerifyOAuthCodeOptions struct {
 	AccountUsername string
 	AppClientID     string
 	AppVersion      int32
+	RedirectURI     string
+	IsCIMD          bool
 }
 
 func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions) (OAuthCodeData, bool, error) {
@@ -111,19 +119,14 @@ func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions
 	})
 	logger.DebugContext(ctx, "Verifying OAuth code...")
 
-	if len(opts.Code) < 45 {
-		logger.DebugContext(ctx, "Invalid OAuth code length")
-		return OAuthCodeData{}, false, nil
-	}
-
 	parts := strings.Split(opts.Code, "-")
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		logger.DebugContext(ctx, "Invalid OAuth code")
 		return OAuthCodeData{}, false, nil
 	}
 
 	key := buildOAuthCodeKey(parts[0])
-	valByte, err := c.storage.GetWithContext(ctx, key)
+	valByte, err := c.kv().GetWithContext(ctx, key)
 	if err != nil {
 		logger.ErrorContext(ctx, "Error getting OAuth code", "error", err)
 		return OAuthCodeData{}, false, err
@@ -138,19 +141,21 @@ func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions
 		logger.ErrorContext(ctx, "Error unmarshalling OAuth code data", "error", err)
 		return OAuthCodeData{}, false, err
 	}
-	if opts.AccountID != 0 || opts.AppClientID != "" {
-		if data.AccountID != opts.AccountID ||
-			data.AccountUsername != opts.AccountUsername ||
-			data.AppClientID != opts.AppClientID ||
-			data.AppVersion != opts.AppVersion {
-			logger.WarnContext(ctx, "OAuth code host context does not match",
-				"accountID", data.AccountID,
-				"expectedAccountID", opts.AccountID,
-				"appClientID", data.AppClientID,
-				"expectedAppClientID", opts.AppClientID,
-			)
-			return OAuthCodeData{}, false, nil
-		}
+	if data.AccountID != opts.AccountID ||
+		data.AccountUsername != opts.AccountUsername ||
+		data.AppClientID != opts.AppClientID ||
+		data.AppVersion != opts.AppVersion ||
+		data.IsCIMD != opts.IsCIMD ||
+		data.RedirectURI != opts.RedirectURI {
+		logger.WarnContext(ctx, "OAuth code context does not match",
+			"accountID", data.AccountID,
+			"expectedAccountID", opts.AccountID,
+			"appClientID", data.AppClientID,
+			"expectedAppClientID", opts.AppClientID,
+			"isCIMD", data.IsCIMD,
+			"expectedIsCIMD", opts.IsCIMD,
+		)
+		return OAuthCodeData{}, false, nil
 	}
 
 	ok, err := utils.CompareShaHex(parts[1], data.Code)
@@ -162,7 +167,7 @@ func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions
 		logger.DebugContext(ctx, "Invalid OAuth code")
 		return OAuthCodeData{}, false, nil
 	}
-	if err := c.storage.DeleteWithContext(ctx, key); err != nil {
+	if err := c.kv().DeleteWithContext(ctx, key); err != nil {
 		logger.ErrorContext(ctx, "Error delete OAuth code", "error", err)
 		return OAuthCodeData{}, false, err
 	}

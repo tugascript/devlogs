@@ -24,9 +24,16 @@ const (
 	sessionKeyByteLen int = 32
 )
 
+type kvStorage interface {
+	GetWithContext(ctx context.Context, key string) ([]byte, error)
+	SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error
+	DeleteWithContext(ctx context.Context, key string) error
+}
+
 type Cache struct {
 	logger             *slog.Logger
 	storage            *fiberRedis.Storage
+	testStorage        kvStorage
 	kekTTL             time.Duration
 	dekDecTTL          time.Duration
 	dekEncTTL          time.Duration
@@ -69,6 +76,13 @@ func NewCache(
 		oauthCodeTTL:       time.Duration(oauthCodeTTL) * time.Second,
 		oauthCodeSec:       oauthCodeTTL,
 	}
+}
+
+func (c *Cache) kv() kvStorage {
+	if c.testStorage != nil {
+		return c.testStorage
+	}
+	return c.storage
 }
 
 func (c *Cache) OAuthCodeTTL() int64 {

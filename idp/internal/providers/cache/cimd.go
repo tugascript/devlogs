@@ -25,7 +25,7 @@ func cimdMetadataCacheKey(clientID string) string {
 }
 
 func (c *Cache) GetCIMDMetadata(ctx context.Context, clientID string) (*dtos.CIMDClientMetadata, error) {
-	data, err := c.storage.GetWithContext(ctx, cimdMetadataCacheKey(clientID))
+	data, err := c.kv().GetWithContext(ctx, cimdMetadataCacheKey(clientID))
 	if err != nil || data == nil {
 		return nil, err
 	}
@@ -44,5 +44,5 @@ func (c *Cache) SetCIMDMetadata(ctx context.Context, clientID string, metadata d
 	if err != nil {
 		return err
 	}
-	return c.storage.SetWithContext(ctx, cimdMetadataCacheKey(clientID), data, ttl)
+	return c.kv().SetWithContext(ctx, cimdMetadataCacheKey(clientID), data, ttl)
 }
