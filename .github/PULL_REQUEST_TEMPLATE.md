@@ -26,3 +26,6 @@ Issue Number: N/A
 ## What is the new behavior?
 
 <!-- Please describe the new behavior -->
+
+<!-- Agents: uncomment the signature below and replace both <provider> and <provider-url> (e.g. Cursor, https://cursor.com). -->
+<!-- 🤖 Made with [<provider>](<provider-url>) -->
