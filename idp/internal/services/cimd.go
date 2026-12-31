@@ -17,9 +17,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/services/dtos"
@@ -33,6 +36,8 @@ const (
 	cimdFetchTimeout     = 5 * time.Second
 	cimdDefaultCacheTTL  = 5 * time.Minute
 	cimdMaxCacheTTL      = time.Hour
+
+	clientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 )
 
 var errInvalidCIMD = errors.New("invalid client ID metadata document")
@@ -261,8 +266,142 @@ func validPublicJWKS(raw json.RawMessage) bool {
 }
 
 func hasCIMDGrant(grants []string, grant string) bool {
-	for _, item := range grants {
-		if item == grant {
+	return slices.Contains(grants, grant)
+}
+
+func validateCIMDAuthorizationRequest(metadata CIMDClientMetadata, redirectURI string) *exceptions.ServiceError {
+	if len(metadata.GrantTypes) > 0 && !hasCIMDGrant(metadata.GrantTypes, "authorization_code") {
+		return exceptions.NewForbiddenError()
+	}
+	if len(metadata.ResponseTypes) > 0 && !slices.Contains(metadata.ResponseTypes, "code") {
+		return exceptions.NewForbiddenError()
+	}
+	if redirectURI == "" || !slices.Contains(metadata.RedirectURIs, redirectURI) {
+		return exceptions.NewError(exceptions.OAuthErrorInvalidRedirectURI, "Invalid redirect_uri")
+	}
+	return nil
+}
+
+type verifyCIMDTokenAuthOptions struct {
+	ClientAssertionType string
+	ClientAssertion     string
+	TokenEndpointURL    string
+	IssuerURL           string
+	Now                 time.Time
+}
+
+func verifyCIMDTokenAuth(metadata CIMDClientMetadata, opts verifyCIMDTokenAuthOptions) *exceptions.ServiceError {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	switch metadata.TokenEndpointAuthMethod {
+	case "none":
+		return nil
+	case "private_key_jwt":
+		if opts.ClientAssertionType != clientAssertionTypeJWTBearer || opts.ClientAssertion == "" {
+			return exceptions.NewUnauthorizedError()
+		}
+		var set utils.JWKSet
+		if json.Unmarshal(metadata.JWKS, &set) != nil || len(set.Keys) == 0 || set.Validate() != nil {
+			return exceptions.NewUnauthorizedError()
+		}
+		claims, ok := parseCIMDClientAssertion(opts.ClientAssertion, set, now)
+		if !ok {
+			return exceptions.NewUnauthorizedError()
+		}
+		if claims.Issuer != metadata.ClientID || claims.Subject != metadata.ClientID {
+			return exceptions.NewUnauthorizedError()
+		}
+		if !cimdAudienceMatches(claims.Audience, opts.TokenEndpointURL, opts.IssuerURL) {
+			return exceptions.NewUnauthorizedError()
+		}
+		if claims.ExpiresAt == nil || !claims.ExpiresAt.Time.After(now) {
+			return exceptions.NewUnauthorizedError()
+		}
+		if claims.NotBefore != nil && claims.NotBefore.Time.After(now) {
+			return exceptions.NewUnauthorizedError()
+		}
+		maxLifetime := time.Duration(bearerJWTMaxValiditySecs) * time.Second
+		if claims.IssuedAt != nil {
+			if claims.IssuedAt.Time.After(now.Add(bearerJWTMaxIssuanceTolerance)) {
+				return exceptions.NewUnauthorizedError()
+			}
+			if claims.ExpiresAt.Time.Sub(claims.IssuedAt.Time) > maxLifetime {
+				return exceptions.NewUnauthorizedError()
+			}
+		} else if claims.ExpiresAt.Time.Sub(now) > maxLifetime {
+			return exceptions.NewUnauthorizedError()
+		}
+		return nil
+	default:
+		return exceptions.NewForbiddenError()
+	}
+}
+
+func parseCIMDClientAssertion(assertion string, set utils.JWKSet, now time.Time) (jwt.RegisteredClaims, bool) {
+	validMethods := []string{
+		jwt.SigningMethodES256.Alg(),
+		jwt.SigningMethodEdDSA.Alg(),
+		jwt.SigningMethodRS256.Alg(),
+	}
+	var claims jwt.RegisteredClaims
+	parser := jwt.NewParser(
+		jwt.WithValidMethods(validMethods),
+		jwt.WithExpirationRequired(),
+		jwt.WithTimeFunc(func() time.Time { return now }),
+	)
+
+	// Peek header to determine algorithm and optional kid.
+	unverified, _, err := parser.ParseUnverified(assertion, &claims)
+	if err != nil {
+		return jwt.RegisteredClaims{}, false
+	}
+	alg, _ := unverified.Header["alg"].(string)
+	if !slices.Contains(validMethods, alg) {
+		return jwt.RegisteredClaims{}, false
+	}
+	kid, _ := unverified.Header["kid"].(string)
+
+	for _, jwk := range set.Keys {
+		if !cimdJWKMatchesAlg(jwk, alg) {
+			continue
+		}
+		if kid != "" && jwk.GetKeyID() != kid {
+			continue
+		}
+		pub, err := jwk.ToUsableKey()
+		if err != nil {
+			continue
+		}
+		var verified jwt.RegisteredClaims
+		parsed, err := parser.ParseWithClaims(assertion, &verified, func(_ *jwt.Token) (any, error) {
+			return pub, nil
+		})
+		if err == nil && parsed.Valid {
+			return verified, true
+		}
+	}
+	return jwt.RegisteredClaims{}, false
+}
+
+func cimdJWKMatchesAlg(jwk utils.JWK, alg string) bool {
+	switch jwk.(type) {
+	case *utils.ES256JWK:
+		return alg == jwt.SigningMethodES256.Alg()
+	case *utils.Ed25519JWK:
+		return alg == jwt.SigningMethodEdDSA.Alg()
+	case *utils.RS256JWK:
+		return alg == jwt.SigningMethodRS256.Alg()
+	default:
+		return false
+	}
+}
+
+func cimdAudienceMatches(audience jwt.ClaimStrings, tokenEndpointURL, issuerURL string) bool {
+	for _, aud := range audience {
+		if (tokenEndpointURL != "" && aud == tokenEndpointURL) || (issuerURL != "" && aud == issuerURL) {
 			return true
 		}
 	}

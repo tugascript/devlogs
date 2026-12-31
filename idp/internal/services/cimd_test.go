@@ -8,6 +8,12 @@ package services
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -17,7 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
+	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
 type cimdRoundTripper func(*http.Request) (*http.Response, error)
@@ -195,5 +204,179 @@ func TestValidateCIMDMetadataPrivateJWKS(t *testing.T) {
 	}
 	if err := validateCIMDMetadata(clientID, metadata); err == nil {
 		t.Fatal("expected private key material to be rejected")
+	}
+}
+
+func TestValidateCIMDAuthorizationRequest(t *testing.T) {
+	base := CIMDClientMetadata{
+		ClientID:                "https://client.example/oauth/client.json",
+		ClientName:              "Example",
+		RedirectURIs:            []string{"http://127.0.0.1:3000/callback"},
+		GrantTypes:              []string{"authorization_code"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "none",
+	}
+
+	if err := validateCIMDAuthorizationRequest(base, "http://127.0.0.1:3000/callback"); err != nil {
+		t.Fatalf("expected valid authorization request, got %+v", err)
+	}
+	if err := validateCIMDAuthorizationRequest(base, "https://evil.example/callback"); err == nil || err.Code != exceptions.OAuthErrorInvalidRedirectURI {
+		t.Fatalf("expected invalid_redirect_uri, got %+v", err)
+	}
+	noGrant := base
+	noGrant.GrantTypes = []string{"client_credentials"}
+	if err := validateCIMDAuthorizationRequest(noGrant, base.RedirectURIs[0]); err == nil || err.Code != exceptions.CodeForbidden {
+		t.Fatalf("expected forbidden for missing authorization_code grant, got %+v", err)
+	}
+	noResp := base
+	noResp.ResponseTypes = []string{"id_token"}
+	if err := validateCIMDAuthorizationRequest(noResp, base.RedirectURIs[0]); err == nil || err.Code != exceptions.CodeForbidden {
+		t.Fatalf("expected forbidden for missing code response_type, got %+v", err)
+	}
+}
+
+func TestVerifyCIMDTokenAuth(t *testing.T) {
+	clientID := "https://client.example/oauth/client.json"
+	issuer := "https://acme.id.example.com"
+	tokenURL := issuer + "/v1/auth/oauth2/token"
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	esPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	esOther, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jwksJSON, err := json.Marshal(map[string]any{
+		"keys": []any{
+			utils.ES256JWK{
+				Kty:    "EC",
+				Crv:    "P-256",
+				X:      base64.RawURLEncoding.EncodeToString(esPriv.X.FillBytes(make([]byte, 32))),
+				Y:      base64.RawURLEncoding.EncodeToString(esPriv.Y.FillBytes(make([]byte, 32))),
+				Use:    "sig",
+				Alg:    "ES256",
+				Kid:    "es-1",
+				KeyOps: []string{"verify"},
+			},
+			utils.Ed25519JWK{
+				Kty:    "OKP",
+				Crv:    "Ed25519",
+				X:      base64.RawURLEncoding.EncodeToString(edPub),
+				Use:    "sig",
+				Alg:    "EdDSA",
+				Kid:    "ed-1",
+				KeyOps: []string{"verify"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sign := func(method jwt.SigningMethod, key any, kid string, claims jwt.RegisteredClaims) string {
+		t.Helper()
+		tok := jwt.NewWithClaims(method, claims)
+		if kid != "" {
+			tok.Header["kid"] = kid
+		}
+		signed, err := tok.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+
+	validClaims := func(aud string) jwt.RegisteredClaims {
+		return jwt.RegisteredClaims{
+			Issuer:    clientID,
+			Subject:   clientID,
+			Audience:  jwt.ClaimStrings{aud},
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(2 * time.Minute)),
+		}
+	}
+
+	noneMeta := CIMDClientMetadata{ClientID: clientID, TokenEndpointAuthMethod: "none"}
+	if err := verifyCIMDTokenAuth(noneMeta, verifyCIMDTokenAuthOptions{Now: now}); err != nil {
+		t.Fatalf("expected auth method none to pass, got %+v", err)
+	}
+
+	badMethod := CIMDClientMetadata{ClientID: clientID, TokenEndpointAuthMethod: "client_secret_basic"}
+	if err := verifyCIMDTokenAuth(badMethod, verifyCIMDTokenAuthOptions{Now: now}); err == nil || err.Code != exceptions.CodeForbidden {
+		t.Fatalf("expected forbidden for unsupported auth method, got %+v", err)
+	}
+
+	meta := CIMDClientMetadata{
+		ClientID:                clientID,
+		TokenEndpointAuthMethod: "private_key_jwt",
+		JWKS:                    jwksJSON,
+	}
+
+	cases := []struct {
+		name      string
+		assertTyp string
+		assertion string
+		wantOK    bool
+	}{
+		{"valid ES256 token aud", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", validClaims(tokenURL)), true},
+		{"valid EdDSA issuer aud", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodEdDSA, edPriv, "ed-1", validClaims(issuer)), true},
+		{"valid ES256 without kid", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "", validClaims(tokenURL)), true},
+		{"wrong assertion type", "wrong", sign(jwt.SigningMethodES256, esPriv, "es-1", validClaims(tokenURL)), false},
+		{"missing assertion", clientAssertionTypeJWTBearer, "", false},
+		{"wrong key", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esOther, "es-1", validClaims(tokenURL)), false},
+		{"symmetric HS256 rejected", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodHS256, []byte("secret-key"), "es-1", validClaims(tokenURL)), false},
+		{"wrong iss", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", func() jwt.RegisteredClaims {
+			c := validClaims(tokenURL)
+			c.Issuer = "https://other.example/client.json"
+			return c
+		}()), false},
+		{"wrong sub", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", func() jwt.RegisteredClaims {
+			c := validClaims(tokenURL)
+			c.Subject = "https://other.example/client.json"
+			return c
+		}()), false},
+		{"wrong aud", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", validClaims("https://other.example/token")), false},
+		{"expired", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", func() jwt.RegisteredClaims {
+			c := validClaims(tokenURL)
+			c.ExpiresAt = jwt.NewNumericDate(now.Add(-time.Second))
+			return c
+		}()), false},
+		{"lifetime too long", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", func() jwt.RegisteredClaims {
+			c := validClaims(tokenURL)
+			c.ExpiresAt = jwt.NewNumericDate(now.Add(10 * time.Minute))
+			return c
+		}()), false},
+		{"iat too far in future", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", func() jwt.RegisteredClaims {
+			c := validClaims(tokenURL)
+			c.IssuedAt = jwt.NewNumericDate(now.Add(5 * time.Minute))
+			c.ExpiresAt = jwt.NewNumericDate(now.Add(6 * time.Minute))
+			return c
+		}()), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyCIMDTokenAuth(meta, verifyCIMDTokenAuthOptions{
+				ClientAssertionType: tc.assertTyp,
+				ClientAssertion:     tc.assertion,
+				TokenEndpointURL:    tokenURL,
+				IssuerURL:           issuer,
+				Now:                 now,
+			})
+			if tc.wantOK && err != nil {
+				t.Fatalf("expected success, got %+v", err)
+			}
+			if !tc.wantOK && (err == nil || err.Code != exceptions.CodeUnauthorized) {
+				t.Fatalf("expected unauthorized, got %+v", err)
+			}
+		})
 	}
 }
