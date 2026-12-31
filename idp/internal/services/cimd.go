@@ -59,7 +59,7 @@ func (s *Services) ResolveCIMDClient(ctx context.Context, opts ResolveCIMDClient
 	}
 	metadata, err := s.cache.GetCIMDMetadata(ctx, opts.ClientID)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to get CIMD metadata from cache", "clientID", opts.ClientID, "error", err)
+		logger.ErrorContext(ctx, "failed to get CIMD metadata from cache", "clientID", opts.ClientID, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewInternalServerError()
 	}
 	if metadata != nil {
@@ -71,11 +71,11 @@ func (s *Services) ResolveCIMDClient(ctx context.Context, opts ResolveCIMDClient
 
 	result, err := fetchCIMDClientMetadata(ctx, opts.ClientID, newCIMDHTTPClient())
 	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to fetch CIMD client metadata", "clientID", opts.ClientID, "error", err)
+		logger.ErrorContext(ctx, "failed to fetch CIMD client metadata", "clientID", opts.ClientID, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewValidationError("Unable to resolve client metadata")
 	}
 	if err := s.cache.SetCIMDMetadata(ctx, opts.ClientID, result.Metadata, result.CacheTTL); err != nil {
-		s.logger.ErrorContext(ctx, "failed to set CIMD metadata in cache", "clientID", opts.ClientID, "error", err)
+		logger.ErrorContext(ctx, "failed to set CIMD metadata in cache", "clientID", opts.ClientID, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewInternalServerError()
 	}
 	return result.Metadata, nil
