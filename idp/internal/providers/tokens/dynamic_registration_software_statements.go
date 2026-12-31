@@ -110,4 +110,3 @@ func (t *Tokens) VerifySoftwareStatement(
 	}
 	return claims.SoftwareStatementClaims, claims.RegisteredClaims, nil
 }
-

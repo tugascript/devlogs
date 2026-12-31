@@ -552,4 +552,3 @@ func TestIsValidReverseDomainScheme(t *testing.T) {
 		})
 	}
 }
-

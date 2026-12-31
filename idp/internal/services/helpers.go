@@ -397,4 +397,3 @@ func mapGrantType(grantType string) (database.GrantType, *exceptions.ServiceErro
 		return "", exceptions.NewValidationError("invalid grant type: " + grantType)
 	}
 }
-
