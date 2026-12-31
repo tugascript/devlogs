@@ -54,7 +54,7 @@ Follow the strict layered flow:
 - **Multi-tenancy**: Preserve account/host scoping through `HostMiddleware`, `HostAwareRoute`, and account-scoped SQL queries. Do not weaken tenant isolation.
 - **IDs & schema**: Primary/foreign key serial IDs are `int64` (`bigserial`). When changing schema, update `idp/initial_schema.dbml`, migrations, `queries/*.sql`, `server.PgTypes` (if enums change), regenerate via `make -C idp sqlc`, and update tests in the same change.
 - **Standards sensitivity**: Treat OAuth 2.0, OIDC, Dynamic Client Registration (RFC 7591 / RFC 7592), and Client ID Metadata Documents (CIMD) as standards-sensitive — align with the RFCs and existing well-known discovery endpoints rather than inventing custom fields.
-- **Test DB isolation**: Integration tests in `idp/tests/` target `idp_test` (created by `init-db.sh`). Never point test setup or teardown at a production database.
+- **Test DB isolation**: Integration tests in `idp/tests/` load `idp/.env` via `godotenv.Load` (which preserves pre-set env vars) and run destructive cleanup (`DeleteAllAccounts`: `DELETE FROM "accounts"`). Always run them via `make test-integration` (which overrides `DATABASE_URL` with `TEST_DATABASE_URL`, defaulting to `idp_test`), or explicitly export `DATABASE_URL` to `idp_test` when invoking `go test ./tests` directly. Never target `idp` or a production database.
 
 ## Guardrails on Incomplete Features
 
@@ -79,7 +79,7 @@ Follow the strict layered flow:
 ## Testing and Verification Baseline
 
 - **Unit tests** (fast, no infra): colocate `*_test.go` next to code in `idp/internal/...` and `mailer/internal/...`.
-- **Integration tests** (infra-backed): live in `idp/tests/`, reuse helpers in `idp/tests/common_test.go`, and require local Postgres (`idp_test`), Valkey, and OpenBao from `docker-compose.yml` plus `idp/.env`.
+- **Integration tests** (infra-backed): live in `idp/tests/`, reuse helpers in `idp/tests/common_test.go`, and require local Postgres (`idp_test`), Valkey, and OpenBao from `docker-compose.yml` plus `idp/.env`. `make test-integration` overrides `DATABASE_URL` using `TEST_DATABASE_URL` (default: `idp_test`).
 
 Run the standard verification baseline from the repo root before finishing any coding task:
 
@@ -89,7 +89,7 @@ make check
 
 `make check` runs `git diff --check`, `gofmt` check, `go vet`, unit tests (`idp/internal/...` and `mailer/...`), and `go build ./...` for both modules.
 
-When modifying `idp/` HTTP routes, auth/OAuth flows, database queries/migrations, caching, or crypto, also run the integration suite against local infra:
+When modifying `idp/` HTTP routes, auth/OAuth flows, database queries/migrations, caching, or crypto, also run the integration suite against local infra (`make test-integration` overrides `DATABASE_URL` via `TEST_DATABASE_URL`, defaulting to `idp_test`; override `TEST_DATABASE_URL=...` for a custom local test database):
 
 ```sh
 make infra-up

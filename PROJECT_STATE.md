@@ -57,7 +57,7 @@ The core `idp/` API covers multi-tenant accounts and standard authentication, re
 - **Secret wiping**: Sensitive byte slices and ES256 private keys are released immediately via `defer utils.WipeBytes(...)` and `defer utils.WipeES256PrivateKey(...)`.
 - **Multi-tenant scoping**: Host-aware middleware (`HostMiddleware` / `HostAwareRoute`) and account-scoped SQL queries isolate tenants.
 - **ID & enum consistency**: Serial IDs are `int64` (`bigserial`), and `server.PgTypes` stays synchronized with the 30 PostgreSQL ENUMs in migrations.
-- **Test DB isolation**: Integration tests in `idp/tests/` target `idp_test` (created by `init-db.sh`), never a production database.
+- **Test DB isolation**: Integration tests in `idp/tests/` run destructive cleanup (`DeleteAllAccounts`: `DELETE FROM "accounts"`). `make test-integration` overrides `DATABASE_URL` with `TEST_DATABASE_URL` (defaulting to `idp_test`, created by `init-db.sh`); direct `go test ./tests` runs must explicitly set `DATABASE_URL` to `idp_test` and never target `idp` or a production database.
 
 ## Known gaps and WIP
 

@@ -152,6 +152,8 @@ make -C idp migrate-test-up
 make test-integration
 ```
 
+`make test-integration` overrides `DATABASE_URL` with `TEST_DATABASE_URL` (default: `postgres://postgres:postgres@127.0.0.1:5432/idp_test?sslmode=disable`), matching `migrate-test-up`. Because `idp/tests/` runs `DELETE FROM "accounts"` during cleanup, **never** run `go test ./tests` or `make -C idp test` directly without explicitly setting `DATABASE_URL` to `idp_test`.
+
 ### File headers
 
 New `.go` files need the Mozilla Public License 2.0 header with the current year and contributor name:
