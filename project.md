@@ -111,7 +111,7 @@ OpenBao Transit manages KEKs (AppRole in `production`, dev token locally). In-pr
 `idp/initial_schema.dbml` is the schema source driving migrations in `idp/internal/providers/database/migrations/`. SQL queries live in `idp/internal/providers/database/queries/*.sql` and compile to Go via `sqlc` (`make -C idp sqlc`). Serial IDs use `int64` (`bigserial`).
 
 ### Isolated worktrees and test DB
-Parallel human and agent work uses git worktrees under `.tree/` via the root `Makefile`. Integration tests in `idp/tests/` run against `idp_test`, never production databases.
+Parallel human and agent work uses git worktrees under `.tree/` via the root `Makefile`. Integration tests in `idp/tests/` run via `make test-integration` (which overrides `DATABASE_URL` via `TEST_DATABASE_URL`, defaulting to `idp_test`) — direct `go test ./tests` runs must explicitly set `DATABASE_URL` to `idp_test`, never `idp` or production databases.
 
 ## Verification baseline
 
@@ -121,7 +121,7 @@ Run from the repository root before and after each delivery slice:
 make check
 ```
 
-When changing `idp/` routes, auth/OAuth, SQL queries/migrations, cache, or crypto, also run against local compose infra:
+When changing `idp/` routes, auth/OAuth, SQL queries/migrations, cache, or crypto, also run against local compose infra (`make test-integration` overrides `DATABASE_URL` via `TEST_DATABASE_URL`, defaulting to `idp_test`):
 
 ```sh
 make infra-up

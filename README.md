@@ -130,7 +130,7 @@ This runs:
 - `make test-unit` (`go test ./internal/...` in `idp/` and `go test ./...` in `mailer/`)
 - `make build` (`go build ./...` in `idp/` and `mailer/`)
 
-Run the infra-backed integration test suite (requires `make infra-up`, `make -C idp migrate-test-up`, and `idp/.env` pointed at `idp_test`):
+Run the infra-backed integration test suite (requires `make infra-up`, `make -C idp migrate-test-up`, and `idp/.env`). `make test-integration` overrides `DATABASE_URL` using `TEST_DATABASE_URL` (default: `postgres://postgres:postgres@127.0.0.1:5432/idp_test?sslmode=disable`) so local `idp` dev data is not wiped by `DeleteAllAccounts`. If running `go test ./tests` directly, explicitly pass `DATABASE_URL` pointing to `idp_test`:
 
 ```sh
 make test-integration

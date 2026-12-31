@@ -9,6 +9,7 @@ BRANCH := $(BRANCH_ARG)
 endif
 FORCE ?=
 TREE_ROOT := .tree
+TEST_DATABASE_URL ?= postgres://postgres:postgres@127.0.0.1:5432/idp_test?sslmode=disable
 REMOVE_FLAGS := $(if $(filter 1 true yes TRUE YES,$(FORCE)),--force,)
 COMPOSE ?= $(shell if command -v podman >/dev/null 2>&1 && (command -v podman-compose >/dev/null 2>&1 || podman compose version >/dev/null 2>&1); then echo "podman compose"; elif docker compose version >/dev/null 2>&1; then echo "docker compose"; else echo "docker-compose"; fi)
 
@@ -126,7 +127,7 @@ help:
 	@echo "  make fmt-check                      Fail if any Go file needs gofmt"
 	@echo "  make vet                            Run go vet across idp/ and mailer/"
 	@echo "  make test-unit                      Run fast unit tests (idp/internal/... and mailer/...)"
-	@echo "  make test-integration               Run infra-backed integration tests (idp/tests)"
+	@echo "  make test-integration               Run infra-backed integration tests against TEST_DATABASE_URL (default: idp_test)"
 	@echo "  make build                          Compile all packages in idp/ and mailer/"
 	@echo "  make diff-check                     Run git diff --check (unstaged and staged)"
 	@echo "  make check                          Run diff-check, fmt-check, vet, test-unit, and build"
@@ -161,7 +162,7 @@ test-unit:
 	cd mailer && go test ./...
 
 test-integration:
-	cd idp && go test ./tests
+	cd idp && DATABASE_URL="$(TEST_DATABASE_URL)" go test ./tests
 
 build:
 	cd idp && go build ./...
