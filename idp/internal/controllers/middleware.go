@@ -459,3 +459,27 @@ func getHostAccount(ctx fiber.Ctx) (string, int64, *exceptions.ServiceError) {
 
 	return accountUsername, accountID, nil
 }
+
+func getHostAccountID(ctx fiber.Ctx) int64 {
+	accountID, _ := ctx.Locals("accountID").(int64)
+	return accountID
+}
+
+func getHostAccountUsername(ctx fiber.Ctx) string {
+	accountUsername, _ := ctx.Locals("accountUsername").(string)
+	return accountUsername
+}
+
+func getAppClientID(ctx fiber.Ctx) string {
+	if appClaims, ok := ctx.Locals("app").(tokens.AppClaims); ok {
+		return appClaims.ClientID
+	}
+	return ""
+}
+
+func getAppVersion(ctx fiber.Ctx) int32 {
+	if appClaims, ok := ctx.Locals("app").(tokens.AppClaims); ok {
+		return appClaims.Version
+	}
+	return 0
+}

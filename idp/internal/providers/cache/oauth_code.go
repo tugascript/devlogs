@@ -27,21 +27,29 @@ func buildOAuthCodeKey(codeID string) string {
 }
 
 type OAuthCodeData struct {
-	Email      string `json:"email"`
-	GivenName  string `json:"given_name"`
-	FamilyName string `json:"family_name"`
-	Provider   string `json:"provider"`
-	Challenge  string `json:"challenge"`
-	Code       string `json:"code"`
+	Email           string `json:"email"`
+	GivenName       string `json:"given_name"`
+	FamilyName      string `json:"family_name"`
+	Provider        string `json:"provider"`
+	Challenge       string `json:"challenge"`
+	AccountID       int64  `json:"account_id"`
+	AccountUsername string `json:"account_username"`
+	AppClientID     string `json:"app_client_id"`
+	AppVersion      int32  `json:"app_version"`
+	Code            string `json:"code"`
 }
 
 type GenerateOAuthCodeOptions struct {
-	RequestID  string
-	Email      string
-	GivenName  string
-	FamilyName string
-	Provider   string
-	Challenge  string
+	RequestID       string
+	Email           string
+	GivenName       string
+	FamilyName      string
+	Provider        string
+	Challenge       string
+	AccountID       int64
+	AccountUsername string
+	AppClientID     string
+	AppVersion      int32
 }
 
 func (c *Cache) GenerateOAuthCode(ctx context.Context, opts GenerateOAuthCodeOptions) (string, error) {
@@ -61,12 +69,16 @@ func (c *Cache) GenerateOAuthCode(ctx context.Context, opts GenerateOAuthCodeOpt
 	key := buildOAuthCodeKey(codeID)
 
 	data := OAuthCodeData{
-		Email:      opts.Email,
-		GivenName:  opts.GivenName,
-		FamilyName: opts.FamilyName,
-		Provider:   opts.Provider,
-		Challenge:  opts.Challenge,
-		Code:       utils.Sha256HashHex(code),
+		Email:           opts.Email,
+		GivenName:       opts.GivenName,
+		FamilyName:      opts.FamilyName,
+		Provider:        opts.Provider,
+		Challenge:       opts.Challenge,
+		AccountID:       opts.AccountID,
+		AccountUsername: opts.AccountUsername,
+		AppClientID:     opts.AppClientID,
+		AppVersion:      opts.AppVersion,
+		Code:            utils.Sha256HashHex(code),
 	}
 	val, err := json.Marshal(data)
 	if err != nil {
@@ -83,8 +95,12 @@ func (c *Cache) GenerateOAuthCode(ctx context.Context, opts GenerateOAuthCodeOpt
 }
 
 type VerifyOAuthCodeOptions struct {
-	RequestID string
-	Code      string
+	RequestID       string
+	Code            string
+	AccountID       int64
+	AccountUsername string
+	AppClientID     string
+	AppVersion      int32
 }
 
 func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions) (OAuthCodeData, bool, error) {
@@ -121,6 +137,20 @@ func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions
 	if err := json.Unmarshal(valByte, &data); err != nil {
 		logger.ErrorContext(ctx, "Error unmarshalling OAuth code data", "error", err)
 		return OAuthCodeData{}, false, err
+	}
+	if opts.AccountID != 0 || opts.AppClientID != "" {
+		if data.AccountID != opts.AccountID ||
+			data.AccountUsername != opts.AccountUsername ||
+			data.AppClientID != opts.AppClientID ||
+			data.AppVersion != opts.AppVersion {
+			logger.WarnContext(ctx, "OAuth code host context does not match",
+				"accountID", data.AccountID,
+				"expectedAccountID", opts.AccountID,
+				"appClientID", data.AppClientID,
+				"expectedAppClientID", opts.AppClientID,
+			)
+			return OAuthCodeData{}, false, nil
+		}
 	}
 
 	ok, err := utils.CompareShaHex(parts[1], data.Code)

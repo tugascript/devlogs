@@ -126,11 +126,15 @@ func (c *Controllers) AccountOAuthCallback(ctx fiber.Ctx) error {
 	}
 
 	oauthParams, serviceErr := c.services.ExtLoginAccount(ctx.Context(), services.ExtLoginAccountOptions{
-		RequestID:   requestID,
-		Provider:    urlParams.Provider,
-		Code:        qPrms.Code,
-		State:       qPrms.State,
-		RedirectURL: formatAccountRedirectURL(c.backendDomain, urlParams.Provider),
+		RequestID:       requestID,
+		Provider:        urlParams.Provider,
+		Code:            qPrms.Code,
+		State:           qPrms.State,
+		RedirectURL:     formatAccountRedirectURL(c.backendDomain, urlParams.Provider),
+		AccountID:       getHostAccountID(ctx),
+		AccountUsername: getHostAccountUsername(ctx),
+		AppClientID:     getAppClientID(ctx),
+		AppVersion:      getAppVersion(ctx),
 	})
 	if serviceErr != nil {
 		return c.serviceErrorCallback(logger, ctx, qPrms.State, serviceErr)
@@ -166,12 +170,16 @@ func (c *Controllers) AccountAppleCallback(ctx fiber.Ctx) error {
 	}
 
 	oauthParams, serviceErr := c.services.AppleLoginAccount(ctx.Context(), services.AppleLoginAccountOptions{
-		RequestID: requestID,
-		FirstName: user.Name.FirstName,
-		LastName:  user.Name.LastName,
-		Email:     user.Email,
-		Code:      body.Code,
-		State:     body.State,
+		RequestID:       requestID,
+		FirstName:       user.Name.FirstName,
+		LastName:        user.Name.LastName,
+		Email:           user.Email,
+		Code:            body.Code,
+		State:           body.State,
+		AccountID:       getHostAccountID(ctx),
+		AccountUsername: getHostAccountUsername(ctx),
+		AppClientID:     getAppClientID(ctx),
+		AppVersion:      getAppVersion(ctx),
 	})
 	if serviceErr != nil {
 		return c.serviceErrorCallback(logger, ctx, body.State, serviceErr)

@@ -7,12 +7,14 @@
 package controllers
 
 import (
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/tugascript/devlogs/idp/internal/controllers/bodies"
+	"github.com/tugascript/devlogs/idp/internal/controllers/paths"
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/tokens"
 
@@ -20,6 +22,25 @@ import (
 )
 
 const usersOAuthLocation string = "users_oauth"
+
+type saveUserOAuthRefreshCookieOptions struct {
+	clientID            string
+	refreshToken        string
+	refreshTokenIdleTtl int32
+}
+
+func (c *Controllers) saveUserOAuthRefreshCookie(ctx fiber.Ctx, opts saveUserOAuthRefreshCookieOptions) {
+	ctx.Cookie(&fiber.Cookie{
+		Name:     fmt.Sprintf("%s_%s_%s", c.cookieName, opts.clientID, refreshCookieSuffix),
+		Value:    opts.refreshToken,
+		Path:     paths.V1,
+		Domain:   c.backendDomain,
+		Secure:   true,
+		HTTPOnly: true,
+		SameSite: fiber.CookieSameSiteNoneMode,
+		MaxAge:   int(opts.refreshTokenIdleTtl),
+	})
+}
 
 func (c *Controllers) AccountDistributedOAuthPublicJWKs(ctx fiber.Ctx) error {
 	requestID := getRequestID(ctx)
@@ -213,6 +234,60 @@ func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
 }
 
+func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string) error {
+	logger := c.buildLogger(requestID, usersOAuthLocation, "userAuthorizationCodeToken")
+
+	body := bodies.OAuthCodeLoginBody{
+		ClientID:     ctx.FormValue("client_id"),
+		GrantType:    ctx.FormValue("grant_type"),
+		Code:         ctx.FormValue("code"),
+		CodeVerifier: ctx.FormValue("code_verifier"),
+	}
+	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	accountUsername, accountID, serviceErr := getHostAccount(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	appClaims, serviceErr := getAppClaims(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+	}
+
+	authDTO, servicesErr := c.services.OAuthLoginUser(
+		ctx,
+		services.OAuthLoginUserOptions{
+			RequestID:         requestID,
+			Code:              body.Code,
+			ChallengeVerifier: body.CodeVerifier,
+			AccountID:         accountID,
+			AccountUsername:   accountUsername,
+			AppClientID:       body.ClientID,
+			AppVersion:        appClaims.Version,
+			IPAddress:         ctx.IP(),
+			UserAgent:         ctx.Get(fiber.HeaderUserAgent),
+		},
+	)
+	if servicesErr != nil {
+		return oauthErrorResponseMapper(logger, ctx, servicesErr)
+	}
+
+	if authDTO.RefreshToken != "" {
+		c.saveUserOAuthRefreshCookie(ctx, saveUserOAuthRefreshCookieOptions{
+			clientID:            body.ClientID,
+			refreshToken:        authDTO.RefreshToken,
+			refreshTokenIdleTtl: int32(c.services.GetRefreshTTL()),
+		})
+	}
+
+	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
+	logResponse(logger, ctx, fiber.StatusOK)
+	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
+}
+
 func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {
 	requestID := getRequestID(ctx)
 	logger := c.buildLogger(requestID, usersOAuthLocation, "UsersOAuthToken")
@@ -228,6 +303,8 @@ func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {
 		return c.userPasswordToken(ctx, requestID)
 	case grantTypeRefresh:
 		return c.userRefreshToken(ctx, requestID)
+	case grantTypeAuthorization:
+		return c.userAuthorizationCodeToken(ctx, requestID)
 	default:
 		logger.WarnContext(ctx.Context(), "Unsupported grant_type", "grantType", grantType)
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorUnsupportedGrantType)

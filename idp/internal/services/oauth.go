@@ -277,11 +277,15 @@ func (s *Services) saveExtAccount(
 }
 
 type ExtLoginAccountOptions struct {
-	RequestID   string
-	Provider    string
-	Code        string
-	State       string
-	RedirectURL string
+	RequestID       string
+	Provider        string
+	Code            string
+	State           string
+	RedirectURL     string
+	AccountID       int64
+	AccountUsername string
+	AppClientID     string
+	AppVersion      int32
 }
 
 func (s *Services) ExtLoginAccount(
@@ -314,12 +318,16 @@ func (s *Services) ExtLoginAccount(
 	}
 
 	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
-		RequestID:  opts.RequestID,
-		Email:      userData.Email,
-		GivenName:  userData.FirstName,
-		FamilyName: userData.LastName,
-		Provider:   opts.Provider,
-		Challenge:  stateData.Challenge,
+		RequestID:       opts.RequestID,
+		Email:           userData.Email,
+		GivenName:       userData.FirstName,
+		FamilyName:      userData.LastName,
+		Provider:        opts.Provider,
+		Challenge:       stateData.Challenge,
+		AccountID:       opts.AccountID,
+		AccountUsername: opts.AccountUsername,
+		AppClientID:     opts.AppClientID,
+		AppVersion:      opts.AppVersion,
 	})
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
@@ -334,12 +342,16 @@ func (s *Services) ExtLoginAccount(
 }
 
 type AppleLoginAccountOptions struct {
-	RequestID string
-	FirstName string
-	LastName  string
-	Email     string
-	Code      string
-	State     string
+	RequestID       string
+	FirstName       string
+	LastName        string
+	Email           string
+	Code            string
+	State           string
+	AccountID       int64
+	AccountUsername string
+	AppClientID     string
+	AppVersion      int32
 }
 
 func (s *Services) AppleLoginAccount(
@@ -390,12 +402,16 @@ func (s *Services) AppleLoginAccount(
 	}
 
 	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
-		RequestID:  opts.RequestID,
-		Email:      opts.Email,
-		GivenName:  opts.FirstName,
-		FamilyName: opts.LastName,
-		Provider:   AuthProviderApple,
-		Challenge:  stateData.Challenge,
+		RequestID:       opts.RequestID,
+		Email:           opts.Email,
+		GivenName:       opts.FirstName,
+		FamilyName:      opts.LastName,
+		Provider:        AuthProviderApple,
+		Challenge:       stateData.Challenge,
+		AccountID:       opts.AccountID,
+		AccountUsername: opts.AccountUsername,
+		AppClientID:     opts.AppClientID,
+		AppVersion:      opts.AppVersion,
 	})
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)

@@ -20,7 +20,12 @@ func (r *Routes) OAuthRoutes(app *fiber.App) {
 		r.controllers.GlobalOAuthPublicJWKs,
 		r.controllers.AccountDistributedOAuthPublicJWKs,
 	))
-	router.Post(paths.OAuthToken, r.controllers.HostMiddleware, r.controllers.AccountOAuthToken)
+	router.Post(
+		paths.OAuthToken,
+		r.controllers.HostMiddleware,
+		HostAwareRoute(nextHandler, r.controllers.AppAccessClaimsMiddleware),
+		HostAwareRoute(r.controllers.AccountOAuthToken, r.controllers.UsersOAuthToken),
+	)
 	router.Get(
 		paths.OAuthAuth,
 		r.controllers.HostMiddleware,
