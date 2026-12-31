@@ -39,7 +39,11 @@ Prerequisites and full setup instructions are in [README.md](README.md).
 ```sh
 cp idp/.env.example idp/.env
 cp mailer/.env.example mailer/.env
+# Replace COOKIE_SECRET in idp/.env with a Base64-encoded 16/24/32-byte key (e.g. `openssl rand -base64 32`)
 make infra-up
+# Migrate the `idp` database used by `make -C idp run`
+migrate -path idp/internal/providers/database/migrations -database "postgres://postgres:postgres@127.0.0.1:5432/idp?sslmode=disable" up
+# Migrate the `idp_test` database used by `make test-integration`
 make -C idp migrate-test-up
 make -C idp run
 make -C mailer run

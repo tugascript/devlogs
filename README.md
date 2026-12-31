@@ -69,7 +69,7 @@ An open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 / OIDC)
 
 ## Local Setup
 
-1. Copy the environment templates and adjust values as needed:
+1. Copy the environment templates and adjust values as needed (generate `COOKIE_SECRET` in `idp/.env` with `openssl rand -base64 32` — Fiber v3 `encryptcookie` panics on startup with the placeholder):
 
    ```sh
    cp idp/.env.example idp/.env
@@ -84,9 +84,10 @@ An open-source, self-hostable, multi-tenant Identity Provider (OAuth 2.0 / OIDC)
 
    `init-db.sh` initializes both the `idp` and `idp_test` databases on first Postgres startup.
 
-3. Apply database migrations to `idp_test` (and to `idp` using `migrate` with your `idp` `DATABASE_URL`):
+3. Apply database migrations to `idp` (for running the API) and `idp_test` (for integration tests):
 
    ```sh
+   migrate -path idp/internal/providers/database/migrations -database "postgres://postgres:postgres@127.0.0.1:5432/idp?sslmode=disable" up
    make -C idp migrate-test-up
    ```
 

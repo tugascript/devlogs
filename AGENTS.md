@@ -32,7 +32,7 @@ Follow the strict layered flow:
   - **Never perform HTTPS or external network I/O inside a database transaction.**
 - **`internal/providers/`**:
   - **`database/`**: `Database` wraps sqlc `*Queries` and `*pgxpool.Pool` (`BeginTx`, `InTransaction` for nested savepoints, `FinalizeTx`). Map pgx errors via `exceptions.FromDBError`. Schema source is `idp/initial_schema.dbml` -> migrations in `internal/providers/database/migrations/`; SQL queries live in `internal/providers/database/queries/*.sql`; regenerate Go bindings via `make -C idp sqlc`. **Never hand-edit generated `*.sql.go` or `models.go` files.**
-  - **`cache/`**: Valkey/Redis distributed cache for short-lived/non-secret entries (public/private JWKs as configured, JWKS, account usernames, well-known OIDC configs, OAuth states/codes). **Do not reintroduce long-lived KEK/DEK caches.**
+  - **`cache/`**: Valkey/Redis distributed cache for KEK UUIDs (`kek.go`), encrypted DEK ciphertexts (`dek.go`), public/private JWKs as configured, JWKS, account usernames, well-known OIDC configs, and OAuth states/codes. **Do not reintroduce in-process plaintext KEK/DEK caches or unbounded/0-TTL secret caches.**
   - **`crypto/`**: OpenBao Transit KEK (`kek.go`, AppRole in `ENV=production`, dev token otherwise), envelope-encrypted DEKs (`dek.go`), HMAC (`hmac.go`), JWK (`jwk.go`), and TOTP (`totp.go`). Always wipe sensitive bytes and private keys (`defer utils.WipeBytes(...)`, `defer utils.WipeES256PrivateKey(...)`).
   - **`tokens/`, `oauth/`, `mailer/`**: Single-responsibility adapters for JWT issuance/verification, external OAuth providers (GitHub, Google, Facebook, Apple, Microsoft), and Redis pub/sub email publishing.
 - **`internal/exceptions/` & `internal/utils/`**:
