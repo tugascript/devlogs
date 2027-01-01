@@ -177,6 +177,88 @@ type OAuthLoginUserOptions struct {
 	BackendDomain       string
 }
 
+type resolveCIMDTokenClientOptions struct {
+	requestID           string
+	accountID           int64
+	accountUsername     string
+	clientID            string
+	clientAssertionType string
+	clientAssertion     string
+	backendDomain       string
+	requiredGrant       string
+}
+
+func (s *Services) resolveCIMDTokenClient(
+	ctx context.Context,
+	logger *slog.Logger,
+	opts resolveCIMDTokenClientOptions,
+) (resolvedUserOAuthClient, *exceptions.ServiceError) {
+	if !isCIMDClientIDCandidate(opts.clientID) {
+		logger.WarnContext(ctx, "App claims required for non-CIMD client")
+		return resolvedUserOAuthClient{}, exceptions.NewUnauthorizedError()
+	}
+
+	// Registered apps (varchar(22)) keep precedence even when client_id is a short HTTPS URL.
+	if len(opts.clientID) <= maxRegisteredAppClientIDLen {
+		_, appErr := s.GetAppByClientIDAndAccountID(ctx, GetAppByClientIDAndAccountIDOptions{
+			RequestID: opts.requestID,
+			ClientID:  opts.clientID,
+			AccountID: opts.accountID,
+		})
+		if appErr == nil {
+			logger.WarnContext(ctx, "App claims required for registered client")
+			return resolvedUserOAuthClient{}, exceptions.NewUnauthorizedError()
+		}
+		if appErr.Code != exceptions.CodeNotFound {
+			logger.ErrorContext(ctx, "Failed to check registered app precedence", "serviceError", appErr)
+			return resolvedUserOAuthClient{}, appErr
+		}
+	}
+
+	cimd, cimdErr := s.ResolveCIMDClient(ctx, ResolveCIMDClientOptions{
+		RequestID: opts.requestID,
+		ClientID:  opts.clientID,
+	})
+	if cimdErr != nil {
+		logger.WarnContext(ctx, "Failed to resolve CIMD client", "serviceError", cimdErr)
+		return resolvedUserOAuthClient{}, cimdErr
+	}
+	if len(cimd.GrantTypes) > 0 && !slices.Contains(cimd.GrantTypes, opts.requiredGrant) {
+		logger.WarnContext(ctx, "CIMD client does not support requested grant", "grant", opts.requiredGrant)
+		return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
+	}
+
+	issuerURL := fmt.Sprintf("https://%s.%s", opts.accountUsername, opts.backendDomain)
+	tokenEndpointURL := issuerURL + paths.V1 + paths.AuthBase + paths.OAuthBase + paths.OAuthToken
+	jti, jtiTTL, authErr := verifyCIMDTokenAuth(cimd, verifyCIMDTokenAuthOptions{
+		ClientAssertionType: opts.clientAssertionType,
+		ClientAssertion:     opts.clientAssertion,
+		TokenEndpointURL:    tokenEndpointURL,
+		IssuerURL:           issuerURL,
+	})
+	if authErr != nil {
+		logger.WarnContext(ctx, "CIMD token authentication failed", "serviceError", authErr)
+		return resolvedUserOAuthClient{}, authErr
+	}
+	if jti != "" {
+		ok, err := s.cache.ConsumeCIMDAssertionJTI(ctx, cimd.ClientID, jti, jtiTTL)
+		if err != nil {
+			logger.ErrorContext(ctx, "Failed to consume CIMD assertion jti", "error", err)
+			return resolvedUserOAuthClient{}, exceptions.NewInternalServerError()
+		}
+		if !ok {
+			logger.WarnContext(ctx, "Replayed CIMD client assertion jti")
+			return resolvedUserOAuthClient{}, exceptions.NewError(exceptions.OAuthErrorInvalidClient, "Client assertion already used")
+		}
+	}
+
+	return resolvedUserOAuthClient{
+		appDTO: dtos.AppDTO{ClientID: cimd.ClientID},
+		scopes: defaultCIMDScopes,
+		isCIMD: true,
+	}, nil
+}
+
 func (s *Services) resolveUserOAuthTokenClient(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -204,70 +286,79 @@ func (s *Services) resolveUserOAuthTokenClient(
 		return resolvedUserOAuthClient{appDTO: appDTO, scopes: appDTO.DefaultScopes}, nil
 	}
 
-	if !isCIMDClientIDCandidate(opts.AppClientID) {
-		logger.WarnContext(ctx, "App claims required for non-CIMD client")
-		return resolvedUserOAuthClient{}, exceptions.NewUnauthorizedError()
-	}
+	return s.resolveCIMDTokenClient(ctx, logger, resolveCIMDTokenClientOptions{
+		requestID:           opts.RequestID,
+		accountID:           opts.AccountID,
+		accountUsername:     opts.AccountUsername,
+		clientID:            opts.AppClientID,
+		clientAssertionType: opts.ClientAssertionType,
+		clientAssertion:     opts.ClientAssertion,
+		backendDomain:       opts.BackendDomain,
+		requiredGrant:       GrantTypeAuthorizationCode,
+	})
+}
 
-	// Registered apps (varchar(22)) keep precedence even when client_id is a short HTTPS URL.
-	if len(opts.AppClientID) <= maxRegisteredAppClientIDLen {
-		_, appErr := s.GetAppByClientIDAndAccountID(ctx, GetAppByClientIDAndAccountIDOptions{
-			RequestID: opts.RequestID,
-			ClientID:  opts.AppClientID,
-			AccountID: opts.AccountID,
+type OAuthRefreshUserOptions struct {
+	RequestID           string
+	AccountID           int64
+	AccountUsername     string
+	AppClientID         string
+	AppVersion          int32
+	HasAppClaims        bool
+	Token               string
+	ClientAssertionType string
+	ClientAssertion     string
+	BackendDomain       string
+}
+
+func (s *Services) OAuthRefreshUser(
+	ctx context.Context,
+	opts OAuthRefreshUserOptions,
+) (dtos.AuthDTO, *exceptions.ServiceError) {
+	if opts.HasAppClaims {
+		return s.RefreshUserAccess(ctx, RefreshUserAccessOptions{
+			RequestID:       opts.RequestID,
+			AccountID:       opts.AccountID,
+			AccountUsername: opts.AccountUsername,
+			AppClientID:     opts.AppClientID,
+			AppVersion:      opts.AppVersion,
+			Token:           opts.Token,
 		})
-		if appErr == nil {
-			logger.WarnContext(ctx, "App claims required for registered client")
-			return resolvedUserOAuthClient{}, exceptions.NewUnauthorizedError()
-		}
-		if appErr.Code != exceptions.CodeNotFound {
-			logger.ErrorContext(ctx, "Failed to check registered app precedence", "serviceError", appErr)
-			return resolvedUserOAuthClient{}, appErr
-		}
 	}
 
-	cimd, cimdErr := s.ResolveCIMDClient(ctx, ResolveCIMDClientOptions{
-		RequestID: opts.RequestID,
-		ClientID:  opts.AppClientID,
+	logger := s.buildLogger(opts.RequestID, usersOAuthLocation, "OAuthRefreshUser").With(
+		"accountId", opts.AccountID,
+		"appClientId", opts.AppClientID,
+	)
+	logger.InfoContext(ctx, "OAuth CIMD user refreshing token...")
+
+	client, serviceErr := s.resolveCIMDTokenClient(ctx, logger, resolveCIMDTokenClientOptions{
+		requestID:           opts.RequestID,
+		accountID:           opts.AccountID,
+		accountUsername:     opts.AccountUsername,
+		clientID:            opts.AppClientID,
+		clientAssertionType: opts.ClientAssertionType,
+		clientAssertion:     opts.ClientAssertion,
+		backendDomain:       opts.BackendDomain,
+		requiredGrant:       GrantTypeRefreshToken,
 	})
-	if cimdErr != nil {
-		logger.WarnContext(ctx, "Failed to resolve CIMD client", "serviceError", cimdErr)
-		return resolvedUserOAuthClient{}, cimdErr
-	}
-	if len(cimd.GrantTypes) > 0 && !slices.Contains(cimd.GrantTypes, "authorization_code") {
-		logger.WarnContext(ctx, "CIMD client does not support authorization_code grant")
-		return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
+	if serviceErr != nil {
+		return dtos.AuthDTO{}, serviceErr
 	}
 
-	issuerURL := fmt.Sprintf("https://%s.%s", opts.AccountUsername, opts.BackendDomain)
-	tokenEndpointURL := issuerURL + paths.V1 + paths.AuthBase + paths.OAuthBase + paths.OAuthToken
-	jti, jtiTTL, authErr := verifyCIMDTokenAuth(cimd, verifyCIMDTokenAuthOptions{
-		ClientAssertionType: opts.ClientAssertionType,
-		ClientAssertion:     opts.ClientAssertion,
-		TokenEndpointURL:    tokenEndpointURL,
-		IssuerURL:           issuerURL,
+	authDTO, serviceErr := s.RefreshUserAccess(ctx, RefreshUserAccessOptions{
+		RequestID:       opts.RequestID,
+		AccountID:       opts.AccountID,
+		AccountUsername: opts.AccountUsername,
+		AppClientID:     client.appDTO.ClientID,
+		AppVersion:      0,
+		Token:           opts.Token,
+		IsCIMD:          true,
 	})
-	if authErr != nil {
-		logger.WarnContext(ctx, "CIMD token authentication failed", "serviceError", authErr)
-		return resolvedUserOAuthClient{}, authErr
+	if serviceErr != nil && serviceErr.Code == exceptions.CodeUnauthorized {
+		return dtos.AuthDTO{}, exceptions.NewError(exceptions.OAuthErrorInvalidGrant, "Invalid refresh token")
 	}
-	if jti != "" {
-		ok, err := s.cache.ConsumeCIMDAssertionJTI(ctx, cimd.ClientID, jti, jtiTTL)
-		if err != nil {
-			logger.ErrorContext(ctx, "Failed to consume CIMD assertion jti", "error", err)
-			return resolvedUserOAuthClient{}, exceptions.NewInternalServerError()
-		}
-		if !ok {
-			logger.WarnContext(ctx, "Replayed CIMD client assertion jti")
-			return resolvedUserOAuthClient{}, exceptions.NewError(exceptions.OAuthErrorInvalidClient, "Client assertion already used")
-		}
-	}
-
-	return resolvedUserOAuthClient{
-		appDTO: dtos.AppDTO{ClientID: cimd.ClientID},
-		scopes: defaultCIMDScopes,
-		isCIMD: true,
-	}, nil
+	return authDTO, serviceErr
 }
 
 func (s *Services) OAuthLoginUser(

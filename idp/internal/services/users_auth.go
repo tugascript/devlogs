@@ -866,6 +866,7 @@ type RefreshUserAccessOptions struct {
 	AppVersion      int32
 	AccountUsername string
 	Token           string
+	IsCIMD          bool
 }
 
 func (s *Services) RefreshUserAccess(
@@ -892,6 +893,10 @@ func (s *Services) RefreshUserAccess(
 	}
 	if appClaims.ClientID != opts.AppClientID {
 		logger.WarnContext(ctx, "Invalid app client ID", "tokenAppClientId", appClaims.ClientID, "appClientId", opts.AppClientID)
+		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+	}
+	if opts.IsCIMD && appClaims.Version != 0 {
+		logger.WarnContext(ctx, "Invalid app version for CIMD client", "tokenAppVersion", appClaims.Version)
 		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
 	}
 
@@ -934,34 +939,40 @@ func (s *Services) RefreshUserAccess(
 		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
 	}
 
-	appDTO, serviceErr := s.GetAppByClientIDVersionAndAccountID(ctx, GetAppByClientIDVersionAndAccountIDOptions{
-		RequestID: opts.RequestID,
-		AccountID: opts.AccountID,
-		ClientID:  appClaims.ClientID,
-		Version:   appClaims.Version,
-	})
-	if serviceErr != nil {
-		if serviceErr.Code == exceptions.CodeNotFound {
-			logger.WarnContext(ctx, "App not found")
-			return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+	var appDTO dtos.AppDTO
+	if opts.IsCIMD {
+		appDTO = dtos.AppDTO{ClientID: opts.AppClientID}
+	} else {
+		var appErr *exceptions.ServiceError
+		appDTO, appErr = s.GetAppByClientIDVersionAndAccountID(ctx, GetAppByClientIDVersionAndAccountIDOptions{
+			RequestID: opts.RequestID,
+			AccountID: opts.AccountID,
+			ClientID:  appClaims.ClientID,
+			Version:   appClaims.Version,
+		})
+		if appErr != nil {
+			if appErr.Code == exceptions.CodeNotFound {
+				logger.WarnContext(ctx, "App not found")
+				return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+			}
+
+			logger.ErrorContext(ctx, "Failed to get app by ID", "error", appErr)
+			return dtos.AuthDTO{}, appErr
 		}
 
-		logger.ErrorContext(ctx, "Failed to get app by ID", "error", serviceErr)
-		return dtos.AuthDTO{}, serviceErr
-	}
+		if _, err := s.database.FindAppProfileByAppIDAndUserID(ctx, database.FindAppProfileByAppIDAndUserIDParams{
+			AppID:  appDTO.ID(),
+			UserID: userDTO.ID(),
+		}); err != nil {
+			serviceErr := exceptions.FromDBError(err)
+			if serviceErr.Code == exceptions.CodeNotFound {
+				logger.WarnContext(ctx, "App profile not found")
+				return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+			}
 
-	if _, err := s.database.FindAppProfileByAppIDAndUserID(ctx, database.FindAppProfileByAppIDAndUserIDParams{
-		AppID:  appDTO.ID(),
-		UserID: userDTO.ID(),
-	}); err != nil {
-		serviceErr := exceptions.FromDBError(err)
-		if serviceErr.Code == exceptions.CodeNotFound {
-			logger.WarnContext(ctx, "App profile not found")
-			return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+			logger.ErrorContext(ctx, "Failed to get app profile", "error", serviceErr)
+			return dtos.AuthDTO{}, serviceErr
 		}
-
-		logger.ErrorContext(ctx, "Failed to get app profile", "error", serviceErr)
-		return dtos.AuthDTO{}, serviceErr
 	}
 
 	// TODO: fix all user login logic

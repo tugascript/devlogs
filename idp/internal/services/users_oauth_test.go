@@ -25,6 +25,7 @@ import (
 
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/cache"
+	"github.com/tugascript/devlogs/idp/internal/providers/tokens"
 	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
@@ -191,4 +192,155 @@ func TestOAuthLoginUserRejectsReplayedJTIAndInvalidPKCE(t *testing.T) {
 	if svcErr == nil || svcErr.Code != exceptions.OAuthErrorInvalidClient {
 		t.Fatalf("expected invalid_client for replayed jti, got %+v", svcErr)
 	}
+}
+
+func TestOAuthRefreshUserCIMDAuthAndGrantValidation(t *testing.T) {
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	kv := &serviceTestKV{values: map[string][]byte{}}
+	c := cache.NewCacheWithKV(logger, kv, 60, 30)
+	backendDomain := "id.example.com"
+	jwtSvc := tokens.NewTokens(logger, backendDomain, 900, 900, 900, 3600, 900, 900, 300, 300)
+	svc := NewServices(logger, nil, c, nil, jwtSvc, nil, nil, validator.New(), 0, 0, 0, 0, 0, 0, 0, "", 0)
+
+	t.Run("non-CIMD client without app claims rejected", func(t *testing.T) {
+		_, svcErr := svc.OAuthRefreshUser(ctx, OAuthRefreshUserOptions{
+			RequestID:       "req-1",
+			AccountID:       1,
+			AccountUsername: "acme",
+			AppClientID:     "registered-client-id",
+			Token:           "not-a-valid-jwt",
+			BackendDomain:   backendDomain,
+		})
+		if svcErr == nil || svcErr.Code != exceptions.CodeUnauthorized {
+			t.Fatalf("expected unauthorized, got %+v", svcErr)
+		}
+	})
+
+	t.Run("CIMD client without refresh_token grant rejected", func(t *testing.T) {
+		clientID := "https://no-refresh.example/oauth/client.json"
+		if err := c.SetCIMDMetadata(ctx, clientID, CIMDClientMetadata{
+			ClientID:                clientID,
+			ClientName:              "Auth Code Only",
+			RedirectURIs:            []string{"https://no-refresh.example/cb"},
+			GrantTypes:              []string{"authorization_code"},
+			TokenEndpointAuthMethod: "none",
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		_, svcErr := svc.OAuthRefreshUser(ctx, OAuthRefreshUserOptions{
+			RequestID:       "req-2",
+			AccountID:       1,
+			AccountUsername: "acme",
+			AppClientID:     clientID,
+			Token:           "not-a-valid-jwt",
+			BackendDomain:   backendDomain,
+		})
+		if svcErr == nil || svcErr.Code != exceptions.CodeForbidden {
+			t.Fatalf("expected forbidden, got %+v", svcErr)
+		}
+	})
+
+	t.Run("CIMD none client passes client auth and rejects invalid refresh token with invalid_grant", func(t *testing.T) {
+		clientID := "https://none-refresh.example/oauth/client.json"
+		if err := c.SetCIMDMetadata(ctx, clientID, CIMDClientMetadata{
+			ClientID:                clientID,
+			ClientName:              "Public Refresh",
+			RedirectURIs:            []string{"https://none-refresh.example/cb"},
+			GrantTypes:              []string{"authorization_code", "refresh_token"},
+			TokenEndpointAuthMethod: "none",
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		_, svcErr := svc.OAuthRefreshUser(ctx, OAuthRefreshUserOptions{
+			RequestID:       "req-3",
+			AccountID:       1,
+			AccountUsername: "acme",
+			AppClientID:     clientID,
+			Token:           "not-a-valid-jwt",
+			BackendDomain:   backendDomain,
+		})
+		if svcErr == nil || svcErr.Code != exceptions.OAuthErrorInvalidGrant {
+			t.Fatalf("expected invalid_grant, got %+v", svcErr)
+		}
+	})
+
+	t.Run("CIMD private_key_jwt client authenticates, consumes jti, and rejects replay", func(t *testing.T) {
+		clientID := "https://jwt-refresh.example/oauth/client.json"
+		tokenURL := "https://acme." + backendDomain + "/v1/auth/oauth2/token"
+		esPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jwksJSON, err := json.Marshal(map[string]any{
+			"keys": []any{
+				utils.ES256JWK{
+					Kty:    "EC",
+					Crv:    "P-256",
+					X:      base64.RawURLEncoding.EncodeToString(esPriv.X.FillBytes(make([]byte, 32))),
+					Y:      base64.RawURLEncoding.EncodeToString(esPriv.Y.FillBytes(make([]byte, 32))),
+					Use:    "sig",
+					Alg:    "ES256",
+					Kid:    "es-refresh-1",
+					KeyOps: []string{"verify"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetCIMDMetadata(ctx, clientID, CIMDClientMetadata{
+			ClientID:                clientID,
+			ClientName:              "Confidential Refresh",
+			RedirectURIs:            []string{"https://jwt-refresh.example/cb"},
+			GrantTypes:              []string{"authorization_code", "refresh_token"},
+			TokenEndpointAuthMethod: "private_key_jwt",
+			JWKS:                    jwksJSON,
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now()
+		tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+			ID:        "jti-refresh-1",
+			Issuer:    clientID,
+			Subject:   clientID,
+			Audience:  jwt.ClaimStrings{tokenURL},
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(2 * time.Minute)),
+		})
+		tok.Header["kid"] = "es-refresh-1"
+		assertion, err := tok.SignedString(esPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, svcErr := svc.OAuthRefreshUser(ctx, OAuthRefreshUserOptions{
+			RequestID:           "req-4",
+			AccountID:           1,
+			AccountUsername:     "acme",
+			AppClientID:         clientID,
+			Token:               "not-a-valid-jwt",
+			ClientAssertionType: clientAssertionTypeJWTBearer,
+			ClientAssertion:     assertion,
+			BackendDomain:       backendDomain,
+		})
+		if svcErr == nil || svcErr.Code != exceptions.OAuthErrorInvalidGrant {
+			t.Fatalf("expected invalid_grant after passing private_key_jwt auth, got %+v", svcErr)
+		}
+
+		_, svcErr = svc.OAuthRefreshUser(ctx, OAuthRefreshUserOptions{
+			RequestID:           "req-5",
+			AccountID:           1,
+			AccountUsername:     "acme",
+			AppClientID:         clientID,
+			Token:               "not-a-valid-jwt",
+			ClientAssertionType: clientAssertionTypeJWTBearer,
+			ClientAssertion:     assertion,
+			BackendDomain:       backendDomain,
+		})
+		if svcErr == nil || svcErr.Code != exceptions.OAuthErrorInvalidClient {
+			t.Fatalf("expected invalid_client for replayed refresh jti, got %+v", svcErr)
+		}
+	})
 }

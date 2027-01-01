@@ -184,6 +184,67 @@ func TestUsersOAuthTokenValidationAndOptionalAuth(t *testing.T) {
 		})
 	}
 
+	t.Run("refresh_token with app claims and mismatched client_id returns invalid_client", func(t *testing.T) {
+		app := newTestUsersOAuthApp(ctrl, true, &tokens.AppClaims{ClientID: "registered-app", Version: 1})
+		form := url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {"different-app"},
+			"refresh_token": {"header.payload.signature"},
+		}.Encode()
+		req := httptest.NewRequest(http.MethodPost, "/v1/auth/oauth2/token", strings.NewReader(form))
+		req.Header.Set(fiber.HeaderContentType, "application/x-www-form-urlencoded")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOAuthErrorResponse(t, resp, fiber.StatusUnauthorized, exceptions.OAuthErrorInvalidClient)
+	})
+
+	t.Run("refresh_token with CIMD client_id bypasses app-claims gate", func(t *testing.T) {
+		kv := &controllerTestKV{values: map[string][]byte{}}
+		c := cache.NewCacheWithKV(logger, kv, 60, 30)
+		cimdClientID := "https://refresh-client.example/oauth/client.json"
+		if err := c.SetCIMDMetadata(context.Background(), cimdClientID, dtos.CIMDClientMetadata{
+			ClientID:                cimdClientID,
+			ClientName:              "Auth Code Only",
+			RedirectURIs:            []string{"https://refresh-client.example/cb"},
+			GrantTypes:              []string{"authorization_code"},
+			TokenEndpointAuthMethod: "none",
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		cimdSvc := services.NewServices(logger, nil, c, nil, nil, nil, nil, validator.New(), 0, 0, 0, 0, 0, 0, 0, "", 0)
+		cimdCtrl := NewControllers(logger, cimdSvc, validator.New(), "app.example.com", "id.example.com", "session")
+		app := newTestUsersOAuthApp(cimdCtrl, true, nil)
+
+		// Missing refresh_token -> 400 invalid_request (not 401 invalid_token).
+		missingForm := url.Values{
+			"grant_type": {"refresh_token"},
+			"client_id":  {cimdClientID},
+		}.Encode()
+		reqMissing := httptest.NewRequest(http.MethodPost, "/v1/auth/oauth2/token", strings.NewReader(missingForm))
+		reqMissing.Header.Set(fiber.HeaderContentType, "application/x-www-form-urlencoded")
+		respMissing, err := app.Test(reqMissing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOAuthErrorResponse(t, respMissing, fiber.StatusBadRequest, exceptions.OAuthErrorInvalidRequest)
+
+		// Cached CIMD client without refresh_token grant -> 401 unauthorized_client.
+		noGrantForm := url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {cimdClientID},
+			"refresh_token": {"eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.sig"},
+		}.Encode()
+		reqNoGrant := httptest.NewRequest(http.MethodPost, "/v1/auth/oauth2/token", strings.NewReader(noGrantForm))
+		reqNoGrant.Header.Set(fiber.HeaderContentType, "application/x-www-form-urlencoded")
+		respNoGrant, err := app.Test(reqNoGrant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOAuthErrorResponse(t, respNoGrant, fiber.StatusUnauthorized, exceptions.OAuthErrorUnauthorizedClient)
+	})
+
 	t.Run("authorization_code invalid body without auth header passes optional middleware", func(t *testing.T) {
 		app := newTestUsersOAuthApp(ctrl, true, nil)
 		form := url.Values{"grant_type": {"authorization_code"}}.Encode()

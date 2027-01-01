@@ -266,29 +266,54 @@ func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 
-	appClaims, serviceErr := getAppClaims(ctx)
-	if serviceErr != nil {
-		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+	body := bodies.UserOAuthRefreshBody{
+		ClientID:            ctx.FormValue("client_id"),
+		GrantType:           ctx.FormValue("grant_type"),
+		RefreshToken:        ctx.FormValue("refresh_token"),
+		ClientAssertionType: ctx.FormValue("client_assertion_type"),
+		ClientAssertion:     ctx.FormValue("client_assertion"),
 	}
 
-	body := bodies.GrantRefreshTokenBody{
-		GrantType:    ctx.FormValue("grant_type"),
-		RefreshToken: ctx.FormValue("refresh_token"),
+	appClaims, appErr := getAppClaims(ctx)
+	hasAppClaims := appErr == nil
+	if !hasAppClaims && body.ClientID == "" {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
 	}
+	if hasAppClaims && body.ClientID != "" && body.ClientID != appClaims.ClientID {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
+	}
+
 	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 
-	authDTO, serviceErr := c.services.RefreshUserAccess(ctx.Context(), services.RefreshUserAccessOptions{
-		RequestID:       requestID,
-		AccountID:       accountID,
-		AccountUsername: accountUsername,
-		AppClientID:     appClaims.ClientID,
-		AppVersion:      appClaims.Version,
-		Token:           body.RefreshToken,
+	clientID := body.ClientID
+	if hasAppClaims {
+		clientID = appClaims.ClientID
+	}
+
+	authDTO, serviceErr := c.services.OAuthRefreshUser(ctx.Context(), services.OAuthRefreshUserOptions{
+		RequestID:           requestID,
+		AccountID:           accountID,
+		AccountUsername:     accountUsername,
+		AppClientID:         clientID,
+		AppVersion:          appClaims.Version,
+		HasAppClaims:        hasAppClaims,
+		Token:               body.RefreshToken,
+		ClientAssertionType: body.ClientAssertionType,
+		ClientAssertion:     body.ClientAssertion,
+		BackendDomain:       c.backendDomain,
 	})
 	if serviceErr != nil {
-		return oauthErrorResponseMapper(logger, ctx, serviceErr)
+		return userOAuthTokenErrorResponse(logger, ctx, serviceErr)
+	}
+
+	if authDTO.RefreshToken != "" {
+		c.saveUserOAuthRefreshCookie(ctx, saveUserOAuthRefreshCookieOptions{
+			clientID:            clientID,
+			refreshToken:        authDTO.RefreshToken,
+			refreshTokenIdleTtl: int32(c.services.GetRefreshTTL()),
+		})
 	}
 
 	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)

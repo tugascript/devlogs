@@ -22,3 +22,11 @@ type UserOAuthCodeLoginBody struct {
 	ClientAssertionType string `json:"client_assertion_type" validate:"omitempty,min=1"`
 	ClientAssertion     string `json:"client_assertion" validate:"omitempty,min=1"`
 }
+
+type UserOAuthRefreshBody struct {
+	ClientID            string `json:"client_id" validate:"omitempty,min=1,max=2048"`
+	GrantType           string `json:"grant_type" validate:"required,eq=refresh_token"`
+	RefreshToken        string `json:"refresh_token" validate:"required,jwt"`
+	ClientAssertionType string `json:"client_assertion_type" validate:"omitempty,min=1"`
+	ClientAssertion     string `json:"client_assertion" validate:"omitempty,min=1"`
+}
