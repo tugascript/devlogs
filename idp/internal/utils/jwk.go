@@ -327,7 +327,7 @@ func (j *RS256JWK) Validate() error {
 	if err := validateCommonJWKFields(j.Kid, j.Use, j.KeyOps); err != nil {
 		return err
 	}
-	if j.Alg != algRS256 || j.Kty != ecKty {
+	if j.Alg != algRS256 || j.Kty != rsaKty {
 		return fmt.Errorf("invalid algorithm or key type")
 	}
 	if !BasicBase64URLValidator(j.N) {

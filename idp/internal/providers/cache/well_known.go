@@ -46,7 +46,7 @@ func (c *Cache) AddWellKnownOIDCConfig(
 		return "", err
 	}
 
-	if err := c.storage.SetWithContext(
+	if err := c.kv().SetWithContext(
 		ctx,
 		fmt.Sprintf("%s:%s", wellKnownOIDCConfigPrefix, opts.AccountUsername),
 		oidcConfigBytes,
@@ -75,7 +75,7 @@ func (c *Cache) GetWellKnownOIDCConfig(
 	}).With("accountUsername", opts.AccountUsername)
 	logger.DebugContext(ctx, "Getting well known OIDC config...")
 
-	oidcConfigBytes, err := c.storage.GetWithContext(
+	oidcConfigBytes, err := c.kv().GetWithContext(
 		ctx,
 		fmt.Sprintf("%s:%s", wellKnownOIDCConfigPrefix, opts.AccountUsername),
 	)

@@ -8,20 +8,45 @@ package cache
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/tugascript/devlogs/idp/internal/services/dtos"
+	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
-const cimdMetadataPrefix = "oauth_cimd_metadata"
+const (
+	cimdMetadataPrefix     = "oauth_cimd_metadata"
+	cimdAssertionJTIPrefix = "oauth_cimd_jti"
+)
 
 func cimdMetadataCacheKey(clientID string) string {
-	digest := sha256.Sum256([]byte(clientID))
-	return fmt.Sprintf("%s:%s", cimdMetadataPrefix, hex.EncodeToString(digest[:]))
+	return fmt.Sprintf("%s:%s", cimdMetadataPrefix, utils.Sha256HashHex(clientID))
+}
+
+func cimdAssertionJTICacheKey(clientID, jti string) string {
+	return fmt.Sprintf("%s:%s", cimdAssertionJTIPrefix, utils.Sha256HashHex(clientID+"\x00"+jti))
+}
+
+// ConsumeCIMDAssertionJTI marks a private_key_jwt jti as used for the given
+// client ID for ttl. Returns true on first use, false on replay or non-positive ttl.
+func (c *Cache) ConsumeCIMDAssertionJTI(ctx context.Context, clientID, jti string, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		return false, nil
+	}
+	key := cimdAssertionJTICacheKey(clientID, jti)
+	existing, err := c.kv().GetWithContext(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	if existing != nil {
+		return false, nil
+	}
+	if err := c.kv().SetWithContext(ctx, key, []byte("1"), ttl); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (c *Cache) GetCIMDMetadata(ctx context.Context, clientID string) (*dtos.CIMDClientMetadata, error) {

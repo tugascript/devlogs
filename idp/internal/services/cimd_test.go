@@ -12,14 +12,19 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +68,65 @@ func TestFetchCIMDClientMetadata(t *testing.T) {
 	}
 }
 
+func TestFetchCIMDClientMetadataClearsJWKSURIAfterMaterializing(t *testing.T) {
+	clientID := "https://client.example/oauth/client.json"
+	jwksURI := "https://client.example/oauth/jwks.json"
+	esPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksBody, err := json.Marshal(map[string]any{
+		"keys": []any{
+			utils.ES256JWK{
+				Kty:    "EC",
+				Crv:    "P-256",
+				X:      base64.RawURLEncoding.EncodeToString(esPriv.X.FillBytes(make([]byte, 32))),
+				Y:      base64.RawURLEncoding.EncodeToString(esPriv.Y.FillBytes(make([]byte, 32))),
+				Use:    "sig",
+				Alg:    "ES256",
+				Kid:    "es-1",
+				KeyOps: []string{"verify"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaBody := `{"client_id":"` + clientID + `","client_name":"JWKS Client","redirect_uris":["https://client.example/cb"],"grant_types":["authorization_code"],"token_endpoint_auth_method":"private_key_jwt","jwks_uri":"` + jwksURI + `"}`
+	client := &http.Client{Transport: cimdRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case clientID:
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"max-age=300"}},
+				Body:       io.NopCloser(strings.NewReader(metaBody)),
+			}, nil
+		case jwksURI:
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"max-age=60"}},
+				Body:       io.NopCloser(strings.NewReader(string(jwksBody))),
+			}, nil
+		default:
+			return nil, fmt.Errorf("unexpected URL: %s", req.URL.String())
+		}
+	})}
+
+	got, err := fetchCIMDClientMetadata(context.Background(), clientID, client)
+	if err != nil {
+		t.Fatalf("fetchCIMDClientMetadata failed: %v", err)
+	}
+	if got.Metadata.JWKSURI != "" {
+		t.Fatalf("expected jwks_uri to be cleared after materializing jwks, got %q", got.Metadata.JWKSURI)
+	}
+	if len(got.Metadata.JWKS) == 0 || got.CacheTTL != 60*time.Second {
+		t.Fatalf("unexpected materialized metadata: %#v", got)
+	}
+	if err := validateCIMDMetadata(clientID, got.Metadata); err != nil {
+		t.Fatalf("cached metadata failed re-validation: %v", err)
+	}
+}
+
 func TestFetchCIMDRejectsBadResponses(t *testing.T) {
 	clientID := "https://client.example/oauth/client.json"
 	tests := []struct {
@@ -103,6 +167,8 @@ func TestResolveCIMDClient_InvalidClientID(t *testing.T) {
 		{"not a url", "not-a-url"},
 		{"relative path", "/path/to/client.json"},
 		{"missing scheme", "client.example/client.json"},
+		{"http scheme", "http://client.example/client.json"},
+		{"too long", "https://client.example/" + strings.Repeat("a", cimdMaxClientIDLen)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -122,12 +188,21 @@ func TestResolveCIMDClient_InvalidClientID(t *testing.T) {
 	}
 }
 
-func TestParseCIMDURLRequiresHTTPSAndPath(t *testing.T) {
+func TestParseCIMDURLRules(t *testing.T) {
+	longValid := "https://client.example/" + strings.Repeat("a", 280) + "/client.json"
+	if _, err := parseCIMDURL(longValid); err != nil {
+		t.Fatalf("expected >250 char HTTPS URL to be accepted: %v", err)
+	}
+
 	for _, clientID := range []string{
 		"http://client.example/client.json",
 		"https://client.example",
 		"https://user@client.example/client.json",
 		"https://client.example/client.json#fragment",
+		"https://client.example/../client.json",
+		"https://client.example/a/./b/client.json",
+		"https://client.example/%2e%2e/client.json",
+		"https://client.example/" + strings.Repeat("a", cimdMaxClientIDLen),
 	} {
 		if _, err := parseCIMDURL(clientID); err == nil {
 			t.Errorf("expected %q to be rejected", clientID)
@@ -135,14 +210,40 @@ func TestParseCIMDURLRequiresHTTPSAndPath(t *testing.T) {
 	}
 }
 
-func TestValidateCIMDAllowsNativeRedirectURI(t *testing.T) {
+func TestValidateCIMDRedirectURIs(t *testing.T) {
 	clientID := "https://client.example/oauth/client.json"
-	metadata := CIMDClientMetadata{
-		ClientID: clientID, ClientName: "Native client", RedirectURIs: []string{"com.example.app:/oauth/callback"},
-		GrantTypes: []string{"authorization_code"}, TokenEndpointAuthMethod: "none",
+	for _, allowed := range []string{
+		"https://app.example/cb",
+		"http://localhost:3000/cb",
+		"http://127.0.0.1:8080/cb",
+		"http://[::1]:8080/cb",
+		"com.example.app:/oauth/callback",
+	} {
+		meta := CIMDClientMetadata{
+			ClientID: clientID, ClientName: "Client", RedirectURIs: []string{allowed},
+			GrantTypes: []string{"authorization_code"}, TokenEndpointAuthMethod: "none",
+		}
+		if err := validateCIMDMetadata(clientID, meta); err != nil {
+			t.Errorf("expected redirect_uri %q to be accepted, got %v", allowed, err)
+		}
 	}
-	if err := validateCIMDMetadata(clientID, metadata); err != nil {
-		t.Fatalf("custom-scheme redirect URI should be accepted: %v", err)
+
+	for _, rejected := range []string{
+		"javascript:alert(1)",
+		"data:text/html,hi",
+		"file:///etc/passwd",
+		"vbscript:msgbox(1)",
+		"http://evil.example/cb",
+		"https:///nohost",
+		"custom://cb",
+	} {
+		meta := CIMDClientMetadata{
+			ClientID: clientID, ClientName: "Client", RedirectURIs: []string{rejected},
+			GrantTypes: []string{"authorization_code"}, TokenEndpointAuthMethod: "none",
+		}
+		if err := validateCIMDMetadata(clientID, meta); err == nil {
+			t.Errorf("expected redirect_uri %q to be rejected", rejected)
+		}
 	}
 }
 
@@ -196,14 +297,76 @@ func TestCIMDSafeDialRejectsPrivateAddressBeforeConnecting(t *testing.T) {
 	}
 }
 
-func TestValidateCIMDMetadataPrivateJWKS(t *testing.T) {
+func TestValidateCIMDMetadataJWKSValidation(t *testing.T) {
 	clientID := "https://client.example/oauth/client.json"
-	metadata := CIMDClientMetadata{
-		ClientID: clientID, ClientName: "Confidential client", TokenEndpointAuthMethod: "private_key_jwt",
-		JWKS: []byte(`{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"private"}]}`),
+	tooManyKeys := make([]map[string]any, cimdMaxJWKSKeys+1)
+	for i := range tooManyKeys {
+		tooManyKeys[i] = map[string]any{"kty": "EC", "crv": "P-256", "x": "x", "y": "y", "alg": "ES256", "use": "sig", "kid": fmt.Sprintf("k-%d", i)}
 	}
-	if err := validateCIMDMetadata(clientID, metadata); err == nil {
-		t.Fatal("expected private key material to be rejected")
+	oversizedJWKS, err := json.Marshal(map[string]any{"keys": tooManyKeys})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		jwks string
+	}{
+		{"ec private field d", `{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"private"}]}`},
+		{"symmetric field k", `{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y","alg":"ES256","use":"sig","kid":"1","k":"secret"}]}`},
+		{"uppercase private field D", `{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y","alg":"ES256","use":"sig","kid":"1","D":"private"}]}`},
+		{"exceeds max keys", string(oversizedJWKS)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := CIMDClientMetadata{
+				ClientID: clientID, ClientName: "Confidential client", TokenEndpointAuthMethod: "private_key_jwt",
+				JWKS: []byte(tt.jwks),
+			}
+			if err := validateCIMDMetadata(clientID, meta); err == nil {
+				t.Fatalf("expected %s to be rejected", tt.name)
+			}
+		})
+	}
+}
+
+func TestCIMDFlightGroupCoalescesConcurrentCalls(t *testing.T) {
+	var fg cimdFlightGroup
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	const waiters = 5
+	var wg sync.WaitGroup
+	results := make([]CIMDClientMetadata, waiters)
+	errs := make([]*exceptions.ServiceError, waiters)
+
+	for i := range waiters {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = fg.do(context.Background(), "https://client.example/c.json", func(context.Context) (CIMDClientMetadata, *exceptions.ServiceError) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return CIMDClientMetadata{ClientName: "Coalesced"}, nil
+			})
+		}(i)
+	}
+
+	<-started
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", got)
+	}
+	for i := range waiters {
+		if errs[i] != nil || results[i].ClientName != "Coalesced" {
+			t.Fatalf("waiter %d got unexpected result: meta=%+v err=%+v", i, results[i], errs[i])
+		}
 	}
 }
 
@@ -235,6 +398,30 @@ func TestValidateCIMDAuthorizationRequest(t *testing.T) {
 	}
 }
 
+func TestRS256JWKValidate(t *testing.T) {
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := utils.RS256JWK{
+		Kty:    "RSA",
+		Alg:    "RS256",
+		Use:    "sig",
+		Kid:    "rs-1",
+		KeyOps: []string{"verify"},
+		N:      base64.RawURLEncoding.EncodeToString(rsaPriv.N.Bytes()),
+		E:      base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.E)).Bytes()),
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid RS256 JWK, got %v", err)
+	}
+	invalid := valid
+	invalid.Kty = "EC"
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("expected RS256 JWK with kty=EC to fail validation")
+	}
+}
+
 func TestVerifyCIMDTokenAuth(t *testing.T) {
 	clientID := "https://client.example/oauth/client.json"
 	issuer := "https://acme.id.example.com"
@@ -250,6 +437,10 @@ func TestVerifyCIMDTokenAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,6 +466,15 @@ func TestVerifyCIMDTokenAuth(t *testing.T) {
 				Kid:    "ed-1",
 				KeyOps: []string{"verify"},
 			},
+			utils.RS256JWK{
+				Kty:    "RSA",
+				N:      base64.RawURLEncoding.EncodeToString(rsaPriv.N.Bytes()),
+				E:      base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.E)).Bytes()),
+				Use:    "sig",
+				Alg:    "RS256",
+				Kid:    "rs-1",
+				KeyOps: []string{"verify"},
+			},
 		},
 	})
 	if err != nil {
@@ -296,6 +496,7 @@ func TestVerifyCIMDTokenAuth(t *testing.T) {
 
 	validClaims := func(aud string) jwt.RegisteredClaims {
 		return jwt.RegisteredClaims{
+			ID:        "jti-test-1",
 			Issuer:    clientID,
 			Subject:   clientID,
 			Audience:  jwt.ClaimStrings{aud},
@@ -305,12 +506,12 @@ func TestVerifyCIMDTokenAuth(t *testing.T) {
 	}
 
 	noneMeta := CIMDClientMetadata{ClientID: clientID, TokenEndpointAuthMethod: "none"}
-	if err := verifyCIMDTokenAuth(noneMeta, verifyCIMDTokenAuthOptions{Now: now}); err != nil {
-		t.Fatalf("expected auth method none to pass, got %+v", err)
+	if jti, ttl, err := verifyCIMDTokenAuth(noneMeta, verifyCIMDTokenAuthOptions{Now: now}); err != nil || jti != "" || ttl != 0 {
+		t.Fatalf("expected auth method none to pass, got jti=%q ttl=%s err=%+v", jti, ttl, err)
 	}
 
 	badMethod := CIMDClientMetadata{ClientID: clientID, TokenEndpointAuthMethod: "client_secret_basic"}
-	if err := verifyCIMDTokenAuth(badMethod, verifyCIMDTokenAuthOptions{Now: now}); err == nil || err.Code != exceptions.CodeForbidden {
+	if _, _, err := verifyCIMDTokenAuth(badMethod, verifyCIMDTokenAuthOptions{Now: now}); err == nil || err.Code != exceptions.CodeForbidden {
 		t.Fatalf("expected forbidden for unsupported auth method, got %+v", err)
 	}
 
@@ -328,7 +529,13 @@ func TestVerifyCIMDTokenAuth(t *testing.T) {
 	}{
 		{"valid ES256 token aud", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", validClaims(tokenURL)), true},
 		{"valid EdDSA issuer aud", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodEdDSA, edPriv, "ed-1", validClaims(issuer)), true},
+		{"valid RS256 token aud", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodRS256, rsaPriv, "rs-1", validClaims(tokenURL)), true},
 		{"valid ES256 without kid", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "", validClaims(tokenURL)), true},
+		{"missing jti", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esPriv, "es-1", func() jwt.RegisteredClaims {
+			c := validClaims(tokenURL)
+			c.ID = ""
+			return c
+		}()), false},
 		{"wrong assertion type", "wrong", sign(jwt.SigningMethodES256, esPriv, "es-1", validClaims(tokenURL)), false},
 		{"missing assertion", clientAssertionTypeJWTBearer, "", false},
 		{"wrong key", clientAssertionTypeJWTBearer, sign(jwt.SigningMethodES256, esOther, "es-1", validClaims(tokenURL)), false},
@@ -364,17 +571,20 @@ func TestVerifyCIMDTokenAuth(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := verifyCIMDTokenAuth(meta, verifyCIMDTokenAuthOptions{
+			jti, ttl, err := verifyCIMDTokenAuth(meta, verifyCIMDTokenAuthOptions{
 				ClientAssertionType: tc.assertTyp,
 				ClientAssertion:     tc.assertion,
 				TokenEndpointURL:    tokenURL,
 				IssuerURL:           issuer,
 				Now:                 now,
 			})
-			if tc.wantOK && err != nil {
-				t.Fatalf("expected success, got %+v", err)
+			if tc.wantOK {
+				if err != nil || jti != "jti-test-1" || ttl != 2*time.Minute {
+					t.Fatalf("expected success with jti and ttl, got jti=%q ttl=%s err=%+v", jti, ttl, err)
+				}
+				return
 			}
-			if !tc.wantOK && (err == nil || err.Code != exceptions.CodeUnauthorized) {
+			if err == nil || err.Code != exceptions.CodeUnauthorized {
 				t.Fatalf("expected unauthorized, got %+v", err)
 			}
 		})

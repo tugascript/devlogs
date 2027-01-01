@@ -251,3 +251,26 @@ func TestCIMDMetadataCache(t *testing.T) {
 		t.Fatalf("expected cache hit: got=%+v err=%v", got, err)
 	}
 }
+
+func TestConsumeCIMDAssertionJTI(t *testing.T) {
+	ctx := context.Background()
+	c, _ := newTestCache()
+	clientID := "https://client.example/oauth/client.json"
+	otherClientID := "https://other.example/oauth/client.json"
+
+	if ok, err := c.ConsumeCIMDAssertionJTI(ctx, clientID, "jti-0", 0); err != nil || ok {
+		t.Fatalf("expected non-positive ttl to reject: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.ConsumeCIMDAssertionJTI(ctx, clientID, "jti-1", time.Minute); err != nil || !ok {
+		t.Fatalf("expected first jti use to succeed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.ConsumeCIMDAssertionJTI(ctx, clientID, "jti-1", time.Minute); err != nil || ok {
+		t.Fatalf("expected replayed jti to be rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.ConsumeCIMDAssertionJTI(ctx, clientID, "jti-2", time.Minute); err != nil || !ok {
+		t.Fatalf("expected distinct jti to succeed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.ConsumeCIMDAssertionJTI(ctx, otherClientID, "jti-1", time.Minute); err != nil || !ok {
+		t.Fatalf("expected same jti for distinct client to succeed: ok=%v err=%v", ok, err)
+	}
+}
