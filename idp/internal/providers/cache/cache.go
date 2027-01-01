@@ -9,6 +9,7 @@ package cache
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	fiberRedis "github.com/gofiber/storage/redis/v3"
@@ -34,6 +35,7 @@ type Cache struct {
 	logger             *slog.Logger
 	storage            *fiberRedis.Storage
 	testStorage        KVStorage
+	testNXMu           sync.Mutex
 	kekTTL             time.Duration
 	dekDecTTL          time.Duration
 	dekEncTTL          time.Duration
@@ -98,6 +100,30 @@ func (c *Cache) kv() KVStorage {
 		return c.testStorage
 	}
 	return c.storage
+}
+
+func (c *Cache) setNX(ctx context.Context, key string, val []byte, exp time.Duration) (bool, error) {
+	if c.testStorage != nil {
+		if nx, ok := c.testStorage.(interface {
+			SetNXWithContext(ctx context.Context, key string, val []byte, exp time.Duration) (bool, error)
+		}); ok {
+			return nx.SetNXWithContext(ctx, key, val, exp)
+		}
+		c.testNXMu.Lock()
+		defer c.testNXMu.Unlock()
+		existing, err := c.testStorage.GetWithContext(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		if existing != nil {
+			return false, nil
+		}
+		if err := c.testStorage.SetWithContext(ctx, key, val, exp); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return c.storage.Conn().SetNX(ctx, key, val, exp).Result()
 }
 
 func (c *Cache) OAuthCodeTTL() int64 {

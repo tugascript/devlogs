@@ -10,6 +10,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,5 +274,42 @@ func TestConsumeCIMDAssertionJTI(t *testing.T) {
 	}
 	if ok, err := c.ConsumeCIMDAssertionJTI(ctx, otherClientID, "jti-1", time.Minute); err != nil || !ok {
 		t.Fatalf("expected same jti for distinct client to succeed: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestConsumeCIMDAssertionJTIConcurrent(t *testing.T) {
+	ctx := context.Background()
+	c, _ := newTestCache()
+	clientID := "https://client.example/oauth/client.json"
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var won atomic.Int32
+	var lost atomic.Int32
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ok, err := c.ConsumeCIMDAssertionJTI(ctx, clientID, "jti-race", time.Minute)
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+			if ok {
+				won.Add(1)
+			} else {
+				lost.Add(1)
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	if won.Load() != 1 || lost.Load() != workers-1 {
+		t.Fatalf("expected exactly 1 winner and %d losers, got won=%d lost=%d", workers-1, won.Load(), lost.Load())
 	}
 }
