@@ -18,7 +18,7 @@ type UserOAuthCodeLoginBody struct {
 	GrantType           string `json:"grant_type" validate:"required,eq=authorization_code"`
 	Code                string `json:"code" validate:"required,min=1"`
 	CodeVerifier        string `json:"code_verifier" validate:"required,min=1"`
-	RedirectURI         string `json:"redirect_uri" validate:"omitempty,uri"`
+	RedirectURI         string `json:"redirect_uri" validate:"required,uri"`
 	ClientAssertionType string `json:"client_assertion_type" validate:"omitempty,min=1"`
 	ClientAssertion     string `json:"client_assertion" validate:"omitempty,min=1"`
 }

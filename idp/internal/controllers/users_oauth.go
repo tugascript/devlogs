@@ -7,22 +7,84 @@
 package controllers
 
 import (
+	"encoding/base64"
 	"fmt"
+	"log/slog"
+	"mime"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+
 	"github.com/tugascript/devlogs/idp/internal/controllers/bodies"
 	"github.com/tugascript/devlogs/idp/internal/controllers/params"
 	"github.com/tugascript/devlogs/idp/internal/controllers/paths"
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/tokens"
-
 	"github.com/tugascript/devlogs/idp/internal/services"
+	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
 const usersOAuthLocation string = "users_oauth"
+
+func isFormURLEncodedContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "application/x-www-form-urlencoded"
+}
+
+func isValidPKCES256Challenge(challenge string) bool {
+	if len(challenge) != 43 {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(challenge)
+	return err == nil && len(decoded) == 32
+}
+
+func isValidPKCECodeVerifier(verifier string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for i := range len(verifier) {
+		ch := verifier[i]
+		isUnreserved := (ch >= 'A' && ch <= 'Z') ||
+			(ch >= 'a' && ch <= 'z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '-' || ch == '.' || ch == '_' || ch == '~'
+		if !isUnreserved {
+			return false
+		}
+	}
+	return true
+}
+
+func userOAuthAuthErrorResponse(logger *slog.Logger, ctx fiber.Ctx, serviceErr *exceptions.ServiceError) error {
+	switch serviceErr.Code {
+	case exceptions.OAuthErrorInvalidRedirectURI:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRedirectURI, serviceErr.Message)
+	case exceptions.CodeValidation:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	case exceptions.CodeUnauthorized, exceptions.OAuthErrorInvalidClient:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
+	case exceptions.CodeForbidden:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorUnauthorizedClient)
+	default:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorServerError)
+	}
+}
+
+func userOAuthTokenErrorResponse(logger *slog.Logger, ctx fiber.Ctx, serviceErr *exceptions.ServiceError) error {
+	switch serviceErr.Code {
+	case exceptions.OAuthErrorInvalidGrant, exceptions.CodeValidation:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidGrant)
+	case exceptions.OAuthErrorInvalidClient, exceptions.CodeUnauthorized:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
+	case exceptions.CodeForbidden:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorUnauthorizedClient)
+	default:
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorServerError)
+	}
+}
 
 type saveUserOAuthRefreshCookieOptions struct {
 	clientID            string
@@ -31,11 +93,12 @@ type saveUserOAuthRefreshCookieOptions struct {
 }
 
 func (c *Controllers) saveUserOAuthRefreshCookie(ctx fiber.Ctx, opts saveUserOAuthRefreshCookieOptions) {
+	// Hash client_id so CIMD URLs produce RFC 6265-safe cookie names, and omit
+	// Domain so tenant user cookies stay host-only on the tenant subdomain.
 	ctx.Cookie(&fiber.Cookie{
-		Name:     fmt.Sprintf("%s_%s_%s", c.cookieName, opts.clientID, refreshCookieSuffix),
+		Name:     fmt.Sprintf("%s_%s%s", c.cookieName, utils.Sha256HashHex(opts.clientID)[:16], refreshCookieSuffix),
 		Value:    opts.refreshToken,
 		Path:     paths.V1,
-		Domain:   c.backendDomain,
 		Secure:   true,
 		HTTPOnly: true,
 		SameSite: fiber.CookieSameSiteNoneMode,
@@ -84,10 +147,8 @@ type implicitAuthorizationQuery struct {
 	Nonce        string `validate:"required,min=1"`
 }
 
-func (c *Controllers) AppOAuthImplicitAuthorization(ctx fiber.Ctx) error {
-	requestID := getRequestID(ctx)
-	logger := c.buildLogger(requestID, oauthLocation, "AppOAuthImplicitAuthorization")
-	logRequest(logger, ctx)
+func (c *Controllers) appOAuthImplicitAuthorization(ctx fiber.Ctx, requestID string) error {
+	logger := c.buildLogger(requestID, usersOAuthLocation, "appOAuthImplicitAuthorization")
 
 	accountUsername, accountID, serviceErr := getHostAccount(ctx)
 	if serviceErr != nil {
@@ -242,7 +303,7 @@ func (c *Controllers) UsersOAuthAuth(ctx fiber.Ctx) error {
 
 	switch ctx.Query("response_type") {
 	case "id_token":
-		return c.AppOAuthImplicitAuthorization(ctx)
+		return c.appOAuthImplicitAuthorization(ctx, requestID)
 	case "code":
 		return c.userOAuthAuthorizationCodeURL(ctx, requestID)
 	default:
@@ -268,7 +329,7 @@ func (c *Controllers) userOAuthAuthorizationCodeURL(ctx fiber.Ctx, requestID str
 		State:           ctx.Query("state"),
 	}
 	// Never redirect on invalid params since redirect_uri is not yet validated.
-	if err := c.validate.StructCtx(ctx.Context(), qPrms); err != nil {
+	if err := c.validate.StructCtx(ctx.Context(), qPrms); err != nil || !isValidPKCES256Challenge(qPrms.Challenge) {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 
@@ -285,10 +346,7 @@ func (c *Controllers) userOAuthAuthorizationCodeURL(ctx fiber.Ctx, requestID str
 		State:               qPrms.State,
 	})
 	if serviceErr != nil {
-		if serviceErr.Code == exceptions.OAuthErrorInvalidRedirectURI {
-			return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRedirectURI, serviceErr.Message)
-		}
-		return oauthErrorResponseMapper(logger, ctx, serviceErr)
+		return userOAuthAuthErrorResponse(logger, ctx, serviceErr)
 	}
 
 	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
@@ -308,7 +366,7 @@ func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string
 		ClientAssertionType: ctx.FormValue("client_assertion_type"),
 		ClientAssertion:     ctx.FormValue("client_assertion"),
 	}
-	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
+	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil || !isValidPKCECodeVerifier(body.CodeVerifier) {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 
@@ -338,12 +396,10 @@ func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string
 			ClientAssertionType: body.ClientAssertionType,
 			ClientAssertion:     body.ClientAssertion,
 			BackendDomain:       c.backendDomain,
-			IPAddress:           ctx.IP(),
-			UserAgent:           ctx.Get(fiber.HeaderUserAgent),
 		},
 	)
 	if servicesErr != nil {
-		return oauthErrorResponseMapper(logger, ctx, servicesErr)
+		return userOAuthTokenErrorResponse(logger, ctx, servicesErr)
 	}
 
 	if authDTO.RefreshToken != "" {
@@ -364,7 +420,7 @@ func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {
 	logger := c.buildLogger(requestID, usersOAuthLocation, "UsersOAuthToken")
 	logRequest(logger, ctx)
 
-	if ctx.Get(fiber.HeaderContentType) != "application/x-www-form-urlencoded" {
+	if !isFormURLEncodedContentType(ctx.Get(fiber.HeaderContentType)) {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 

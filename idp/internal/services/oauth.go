@@ -164,7 +164,7 @@ func (s *Services) extOAuthToken(
 	}
 	if serviceErr != nil {
 		logger.WarnContext(ctx, "Failed to get oauth access token", "error", serviceErr)
-		return "", cache.OAuthStateData{}, serviceErr
+		return "", stateData, serviceErr
 	}
 
 	logger.InfoContext(ctx, "Got access token successfully")
@@ -287,7 +287,92 @@ func (s *Services) saveExtAccount(
 type OAuthCallbackResult struct {
 	QueryParams     string
 	RedirectURI     string
+	RequestState    string
 	AccountUsername string
+}
+
+func oauthCallbackBase(stateData cache.OAuthStateData) OAuthCallbackResult {
+	return OAuthCallbackResult{
+		RedirectURI:     stateData.RedirectURI,
+		RequestState:    stateData.RequestState,
+		AccountUsername: stateData.AccountUsername,
+	}
+}
+
+type ResolveOAuthErrorCallbackOptions struct {
+	RequestID string
+	Provider  string
+	State     string
+}
+
+func (s *Services) ResolveOAuthErrorCallback(
+	ctx context.Context,
+	opts ResolveOAuthErrorCallbackOptions,
+) OAuthCallbackResult {
+	if opts.State == "" {
+		return OAuthCallbackResult{}
+	}
+	logger := s.buildLogger(opts.RequestID, oauthLocation, "ResolveOAuthErrorCallback").With(
+		"Provider", opts.Provider,
+	)
+	stateData, found, err := s.cache.GetOAuthState(ctx, cache.GetOAuthStateOptions{
+		RequestID: opts.RequestID,
+		State:     opts.State,
+	})
+	if err != nil {
+		logger.ErrorContext(ctx, "Failed to load OAuth state for error callback", "error", err)
+		return OAuthCallbackResult{}
+	}
+	if !found || stateData.Provider != opts.Provider {
+		return OAuthCallbackResult{}
+	}
+	return oauthCallbackBase(stateData)
+}
+
+type completeExtOAuthCallbackOptions struct {
+	requestID     string
+	provider      string
+	email         string
+	givenName     string
+	familyName    string
+	stateData     cache.OAuthStateData
+	backendDomain string
+}
+
+func (s *Services) completeExtOAuthCallback(
+	ctx context.Context,
+	logger *slog.Logger,
+	opts completeExtOAuthCallbackOptions,
+) (OAuthCallbackResult, *exceptions.ServiceError) {
+	base := oauthCallbackBase(opts.stateData)
+	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
+		RequestID:       opts.requestID,
+		Email:           opts.email,
+		GivenName:       opts.givenName,
+		FamilyName:      opts.familyName,
+		Provider:        opts.provider,
+		Challenge:       opts.stateData.Challenge,
+		AccountID:       opts.stateData.AccountID,
+		AccountUsername: opts.stateData.AccountUsername,
+		AppClientID:     opts.stateData.AppClientID,
+		AppVersion:      opts.stateData.AppVersion,
+		RedirectURI:     opts.stateData.RedirectURI,
+		IsCIMD:          opts.stateData.IsCIMD,
+	})
+	if err != nil {
+		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
+		return base, exceptions.NewInternalServerError()
+	}
+
+	queryParams := make(url.Values)
+	queryParams.Add("code", code)
+	queryParams.Add("state", opts.stateData.RequestState)
+	if opts.stateData.RedirectURI != "" {
+		queryParams.Add("iss", fmt.Sprintf("https://%s.%s", opts.stateData.AccountUsername, opts.backendDomain))
+	}
+	base.QueryParams = queryParams.Encode()
+	logger.InfoContext(ctx, "Generated OAuth code successfully")
+	return base, nil
 }
 
 type ExtLoginAccountOptions struct {
@@ -316,7 +401,7 @@ func (s *Services) ExtLoginAccount(
 		redirectURL: opts.RedirectURL,
 	})
 	if serviceErr != nil {
-		return OAuthCallbackResult{}, serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 
 	userData, serviceErr := s.extOAuthUser(ctx, logger, extOAuthUserOptions{
@@ -325,40 +410,18 @@ func (s *Services) ExtLoginAccount(
 		token:     token,
 	})
 	if serviceErr != nil {
-		return OAuthCallbackResult{}, serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 
-	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
-		RequestID:       opts.RequestID,
-		Email:           userData.Email,
-		GivenName:       userData.FirstName,
-		FamilyName:      userData.LastName,
-		Provider:        opts.Provider,
-		Challenge:       stateData.Challenge,
-		AccountID:       stateData.AccountID,
-		AccountUsername: stateData.AccountUsername,
-		AppClientID:     stateData.AppClientID,
-		AppVersion:      stateData.AppVersion,
-		RedirectURI:     stateData.RedirectURI,
-		IsCIMD:          stateData.IsCIMD,
+	return s.completeExtOAuthCallback(ctx, logger, completeExtOAuthCallbackOptions{
+		requestID:     opts.RequestID,
+		provider:      opts.Provider,
+		email:         userData.Email,
+		givenName:     userData.FirstName,
+		familyName:    userData.LastName,
+		stateData:     stateData,
+		backendDomain: opts.BackendDomain,
 	})
-	if err != nil {
-		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
-		return OAuthCallbackResult{}, exceptions.NewInternalServerError()
-	}
-
-	queryParams := make(url.Values)
-	queryParams.Add("code", code)
-	queryParams.Add("state", stateData.RequestState)
-	if stateData.RedirectURI != "" {
-		queryParams.Add("iss", fmt.Sprintf("https://%s.%s", stateData.AccountUsername, opts.BackendDomain))
-	}
-	logger.InfoContext(ctx, "Generated OAuth code successfully")
-	return OAuthCallbackResult{
-		QueryParams:     queryParams.Encode(),
-		RedirectURI:     stateData.RedirectURI,
-		AccountUsername: stateData.AccountUsername,
-	}, nil
 }
 
 type AppleLoginAccountOptions struct {
@@ -393,6 +456,13 @@ func (s *Services) AppleLoginAccount(
 		logger.WarnContext(ctx, "OAuth State is invalid")
 		return OAuthCallbackResult{}, exceptions.NewValidationError("OAuth State is invalid")
 	}
+	if stateData.Provider != AuthProviderApple {
+		logger.WarnContext(ctx, "OAuth State provider does not match",
+			"expectedProvider", AuthProviderApple,
+			"actualProvider", stateData.Provider,
+		)
+		return OAuthCallbackResult{}, exceptions.NewValidationError("OAuth State provider does not match")
+	}
 
 	idToken, serviceErr := s.oauthProviders.GetAppleIDToken(ctx, oauth.AccessTokenOptions{
 		RequestID: opts.RequestID,
@@ -401,7 +471,7 @@ func (s *Services) AppleLoginAccount(
 	})
 	if serviceErr != nil {
 		logger.WarnContext(ctx, "Failed to get apple AccountID token", "error", serviceErr)
-		return OAuthCallbackResult{}, serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 
 	ok, serviceErr := s.oauthProviders.ValidateAppleIDToken(ctx, oauth.ValidateAppleIDTokenOptions{
@@ -411,44 +481,22 @@ func (s *Services) AppleLoginAccount(
 	})
 	if serviceErr != nil {
 		logger.ErrorContext(ctx, "Failed to validate apple AccountID token", "error", serviceErr)
-		return OAuthCallbackResult{}, serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 	if !ok {
 		logger.WarnContext(ctx, "Apple account is not verified")
-		return OAuthCallbackResult{}, exceptions.NewUnauthorizedError()
+		return oauthCallbackBase(stateData), exceptions.NewUnauthorizedError()
 	}
 
-	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
-		RequestID:       opts.RequestID,
-		Email:           opts.Email,
-		GivenName:       opts.FirstName,
-		FamilyName:      opts.LastName,
-		Provider:        AuthProviderApple,
-		Challenge:       stateData.Challenge,
-		AccountID:       stateData.AccountID,
-		AccountUsername: stateData.AccountUsername,
-		AppClientID:     stateData.AppClientID,
-		AppVersion:      stateData.AppVersion,
-		RedirectURI:     stateData.RedirectURI,
-		IsCIMD:          stateData.IsCIMD,
+	return s.completeExtOAuthCallback(ctx, logger, completeExtOAuthCallbackOptions{
+		requestID:     opts.RequestID,
+		provider:      AuthProviderApple,
+		email:         opts.Email,
+		givenName:     opts.FirstName,
+		familyName:    opts.LastName,
+		stateData:     stateData,
+		backendDomain: opts.BackendDomain,
 	})
-	if err != nil {
-		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
-		return OAuthCallbackResult{}, exceptions.NewInternalServerError()
-	}
-
-	queryParams := make(url.Values)
-	queryParams.Add("code", code)
-	queryParams.Add("state", stateData.RequestState)
-	if stateData.RedirectURI != "" {
-		queryParams.Add("iss", fmt.Sprintf("https://%s.%s", stateData.AccountUsername, opts.BackendDomain))
-	}
-	logger.InfoContext(ctx, "Generated OAuth code successfully")
-	return OAuthCallbackResult{
-		QueryParams:     queryParams.Encode(),
-		RedirectURI:     stateData.RedirectURI,
-		AccountUsername: stateData.AccountUsername,
-	}, nil
 }
 
 type OAuthLoginAccountOptions struct {

@@ -28,8 +28,16 @@ func TestOAuthAuthorizationServerMetadataAdvertisesCIMD(t *testing.T) {
 	if !ok || len(methods) == 0 || methods[0] != "none" {
 		t.Fatalf("public-client authentication method missing: %s", encoded)
 	}
-	if document["issuer"] != "https://tenant.id.example.test" || document["authorization_endpoint"] == nil || document["token_endpoint"] == nil || document["registration_endpoint"] == nil {
-		t.Fatalf("existing authorization metadata missing: %s", encoded)
+	if document["issuer"] != "https://tenant.id.example.test" ||
+		document["authorization_endpoint"] != "https://tenant.id.example.test/v1/auth/oauth2/auth" ||
+		document["token_endpoint"] != "https://tenant.id.example.test/v1/auth/oauth2/token" ||
+		document["registration_endpoint"] != "https://tenant.id.example.test/v1/auth/oauth2/register" {
+		t.Fatalf("unexpected authorization metadata endpoints: %s", encoded)
+	}
+
+	wrapped := NewWellKnownOAuthAuthorizationServerDTO(metadata.WellKnownOIDCConfigurationDTO)
+	if !wrapped.ClientIDMetadataDocumentSupported || len(wrapped.TokenEndpointAuthMethodsSupported) == 0 || wrapped.TokenEndpointAuthMethodsSupported[0] != "none" {
+		t.Fatalf("unexpected wrapped OAuth authorization server DTO: %+v", wrapped)
 	}
 }
 

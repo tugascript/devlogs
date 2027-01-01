@@ -12,6 +12,7 @@ import (
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/cache"
 	"github.com/tugascript/devlogs/idp/internal/services/dtos"
+	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
 const wellKnownLocation = "well_known"
@@ -113,14 +114,10 @@ func (s *Services) WellKnownOIDCConfigurationWithCache(
 func (s *Services) WellKnownOAuthAuthorizationServer(
 	ctx context.Context,
 	opts WellKnownOIDCConfigurationWithCacheOptions,
-) (dtos.WellKnownOAuthAuthorizationServerDTO, *exceptions.ServiceError) {
-	configDTO, serviceErr := s.wellKnownOIDCConfiguration(ctx, opts)
+) (dtos.WellKnownOAuthAuthorizationServerDTO, string, *exceptions.ServiceError) {
+	configDTO, etag, serviceErr := s.WellKnownOIDCConfigurationWithCache(ctx, opts)
 	if serviceErr != nil {
-		return dtos.WellKnownOAuthAuthorizationServerDTO{}, serviceErr
+		return dtos.WellKnownOAuthAuthorizationServerDTO{}, "", serviceErr
 	}
-	return dtos.WellKnownOAuthAuthorizationServerDTO{
-		WellKnownOIDCConfigurationDTO:     configDTO,
-		TokenEndpointAuthMethodsSupported: append([]string{"none"}, dtos.AuthMethodsSupported...),
-		ClientIDMetadataDocumentSupported: true,
-	}, nil
+	return dtos.NewWellKnownOAuthAuthorizationServerDTO(configDTO), utils.GenerateETag([]byte("oauth-as:" + etag)), nil
 }

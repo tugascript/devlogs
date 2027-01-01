@@ -58,7 +58,7 @@ func (c *Controllers) WellKnownOAuthAuthorizationServer(ctx fiber.Ctx) error {
 		return serviceErrorResponse(logger, ctx, serviceErr)
 	}
 
-	configDTO, serviceErr := c.services.WellKnownOAuthAuthorizationServer(ctx.Context(), services.WellKnownOIDCConfigurationWithCacheOptions{
+	configDTO, etag, serviceErr := c.services.WellKnownOAuthAuthorizationServer(ctx.Context(), services.WellKnownOIDCConfigurationWithCacheOptions{
 		RequestID:       requestID,
 		AccountID:       accountID,
 		BackendDomain:   c.backendDomain,
@@ -68,7 +68,13 @@ func (c *Controllers) WellKnownOAuthAuthorizationServer(ctx fiber.Ctx) error {
 		return serviceErrorResponse(logger, ctx, serviceErr)
 	}
 
+	if match := ctx.Get(fiber.HeaderIfNoneMatch); match == etag {
+		logResponse(logger, ctx, fiber.StatusNotModified)
+		return ctx.SendStatus(fiber.StatusNotModified)
+	}
+
 	ctx.Set(fiber.HeaderCacheControl, wellKnownOIDCCacheControl)
+	ctx.Set(fiber.HeaderETag, etag)
 	logResponse(logger, ctx, fiber.StatusOK)
 	return ctx.Status(fiber.StatusOK).JSON(&configDTO)
 }

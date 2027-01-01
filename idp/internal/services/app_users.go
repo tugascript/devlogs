@@ -9,6 +9,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"reflect"
 
 	"github.com/google/uuid"
@@ -42,7 +43,15 @@ func (s *Services) CreateAppUser(
 		"Provider", opts.Provider,
 	)
 	logger.InfoContext(ctx, "Creating app user...")
+	return s.createUserWithProvider(ctx, logger, opts, true)
+}
 
+func (s *Services) createUserWithProvider(
+	ctx context.Context,
+	logger *slog.Logger,
+	opts CreateAppUserOptions,
+	createAppProfile bool,
+) (dtos.UserDTO, *exceptions.ServiceError) {
 	authProvider, serviceErr := mapAuthProvider(opts.Provider)
 	if serviceErr != nil {
 		logger.ErrorContext(ctx, "Failed to map auth provider", "serviceError", serviceErr)
@@ -129,7 +138,7 @@ func (s *Services) CreateAppUser(
 		return dtos.UserDTO{}, serviceErr
 	}
 
-	if err := qrs.CreateUserAuthProvider(ctx, database.CreateUserAuthProviderParams{
+	if err = qrs.CreateUserAuthProvider(ctx, database.CreateUserAuthProviderParams{
 		AccountID: opts.AccountID,
 		UserID:    user.ID,
 		Provider:  authProvider,
@@ -139,17 +148,20 @@ func (s *Services) CreateAppUser(
 		return dtos.UserDTO{}, serviceErr
 	}
 
-	if err := qrs.CreateAppProfile(ctx, database.CreateAppProfileParams{
-		AccountID: opts.AccountID,
-		UserID:    user.ID,
-		AppID:     opts.AppID,
-	}); err != nil {
-		logger.ErrorContext(ctx, "Failed to create app profile", "error", err)
-		serviceErr = exceptions.FromDBError(err)
-		return dtos.UserDTO{}, serviceErr
+	if createAppProfile {
+		if err = qrs.CreateAppProfile(ctx, database.CreateAppProfileParams{
+			AccountID: opts.AccountID,
+			UserID:    user.ID,
+			AppID:     opts.AppID,
+		}); err != nil {
+			logger.ErrorContext(ctx, "Failed to create app profile", "error", err)
+			serviceErr = exceptions.FromDBError(err)
+			return dtos.UserDTO{}, serviceErr
+		}
 	}
 
-	userDTO, serviceErr := dtos.MapUserToDTO(&user)
+	var userDTO dtos.UserDTO
+	userDTO, serviceErr = dtos.MapUserToDTO(&user)
 	if serviceErr != nil {
 		logger.ErrorContext(ctx, "Failed to map user to DTO", "error", serviceErr)
 		return dtos.UserDTO{}, serviceErr

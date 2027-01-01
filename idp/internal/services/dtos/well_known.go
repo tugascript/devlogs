@@ -64,6 +64,7 @@ type WellKnownOAuthAuthorizationServerDTO struct {
 }
 
 var AuthMethodsSupported = []string{"client_secret_basic", "client_secret_post", "private_key_jwt"}
+var OAuthAuthMethodsSupported = append([]string{"none"}, AuthMethodsSupported...)
 var ResponseTypesSupported = []string{"code", "id_token", "code id_token"}
 var SubjectTypesSupported = []string{"public", "pairwise"}
 var CodeChallengeMethodsSupported = []string{"S256"}
@@ -81,8 +82,8 @@ func MapOIDCConfigDTOToWellKnownOIDCConfigurationDTO(configDTO *OIDCConfigDTO, b
 	baseURL := fmt.Sprintf("https://%s.%s", username, utils.ProcessURL(backendDomain))
 	return WellKnownOIDCConfigurationDTO{
 		Issuer:                            baseURL,
-		AuthEndpoint:                      baseURL + paths.AppsBase + paths.OAuthBase + paths.OAuthAuth,
-		TokenEndpoint:                     baseURL + paths.AppsBase + paths.OAuthBase + paths.OAuthToken,
+		AuthEndpoint:                      baseURL + paths.V1 + paths.AuthBase + paths.OAuthBase + paths.OAuthAuth,
+		TokenEndpoint:                     baseURL + paths.V1 + paths.AuthBase + paths.OAuthBase + paths.OAuthToken,
 		UserinfoEndpoint:                  baseURL + paths.AppsBase + paths.OAuthBase + paths.OAuthUserInfo,
 		RegistrationEndpoint:              baseURL + paths.V1 + paths.AuthBase + paths.OAuthBase + paths.OAuthRegister,
 		RevocationEndpoint:                baseURL + paths.AppsBase + paths.OAuthBase + paths.OAuthRevoke,
@@ -100,10 +101,16 @@ func MapOIDCConfigDTOToWellKnownOIDCConfigurationDTO(configDTO *OIDCConfigDTO, b
 	}
 }
 
-func MapOIDCConfigDTOToWellKnownOAuthAuthorizationServerDTO(configDTO *OIDCConfigDTO, backendDomain, username string) WellKnownOAuthAuthorizationServerDTO {
+func NewWellKnownOAuthAuthorizationServerDTO(oidcConfig WellKnownOIDCConfigurationDTO) WellKnownOAuthAuthorizationServerDTO {
 	return WellKnownOAuthAuthorizationServerDTO{
-		WellKnownOIDCConfigurationDTO:     MapOIDCConfigDTOToWellKnownOIDCConfigurationDTO(configDTO, backendDomain, username),
-		TokenEndpointAuthMethodsSupported: append([]string{"none"}, AuthMethodsSupported...),
+		WellKnownOIDCConfigurationDTO:     oidcConfig,
+		TokenEndpointAuthMethodsSupported: OAuthAuthMethodsSupported,
 		ClientIDMetadataDocumentSupported: true,
 	}
+}
+
+func MapOIDCConfigDTOToWellKnownOAuthAuthorizationServerDTO(configDTO *OIDCConfigDTO, backendDomain, username string) WellKnownOAuthAuthorizationServerDTO {
+	return NewWellKnownOAuthAuthorizationServerDTO(
+		MapOIDCConfigDTOToWellKnownOIDCConfigurationDTO(configDTO, backendDomain, username),
+	)
 }
