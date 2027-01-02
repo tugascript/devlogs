@@ -368,7 +368,7 @@ func (s *Services) completeExtOAuthCallback(
 	queryParams.Add("code", code)
 	queryParams.Add("state", opts.stateData.RequestState)
 	if opts.stateData.RedirectURI != "" {
-		queryParams.Add("iss", fmt.Sprintf("https://%s.%s", opts.stateData.AccountUsername, opts.backendDomain))
+		queryParams.Add("iss", fmt.Sprintf("https://%s.%s", opts.stateData.AccountUsername, utils.ProcessURL(opts.backendDomain)))
 	}
 	base.QueryParams = queryParams.Encode()
 	logger.InfoContext(ctx, "Generated OAuth code successfully")

@@ -474,6 +474,36 @@ func TestAccountOAuthCallbackErrorRoutesToTenantRedirectURI(t *testing.T) {
 	if q.Get("error") != "access_denied" || q.Get("state") != "client-state-1" || q.Get("iss") != "https://acme.id.example.com" {
 		t.Fatalf("unexpected callback error query: %s", q.Encode())
 	}
+
+	// Unrecognized provider error strings are sanitized to access_denied and query keys are not duplicated.
+	if err := c.SaveOAuthStateData(context.Background(), cache.SaveOAuthStateDataOptions{
+		RequestID:       "req-2",
+		State:           "ext-state-2",
+		Provider:        services.AuthProviderGoogle,
+		RequestState:    "client-state-2",
+		Challenge:       "chal",
+		AccountID:       1,
+		AccountUsername: "acme",
+		AppClientID:     "https://client.example/oauth/client.json",
+		RedirectURI:     "https://client.example/cb?error=stale&state=stale",
+		IsCIMD:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/auth/oauth2/google/callback?error=evil_custom&state=ext-state-2", nil)
+	resp2, err := app.Test(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	loc2, err := url.Parse(resp2.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q2 := loc2.Query()
+	if len(q2["error"]) != 1 || q2.Get("error") != "access_denied" || len(q2["state"]) != 1 || q2.Get("state") != "client-state-2" {
+		t.Fatalf("expected sanitized single-value error/state query params, got %s", q2.Encode())
+	}
 }
 
 func TestWellKnownOAuthAuthorizationServerCachingAndETag(t *testing.T) {

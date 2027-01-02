@@ -48,6 +48,31 @@ type resolvedUserOAuthClient struct {
 	isCIMD bool
 }
 
+func (s *Services) lookupRegisteredApp(
+	ctx context.Context,
+	logger *slog.Logger,
+	requestID string,
+	accountID int64,
+	clientID string,
+) (dtos.AppDTO, bool, *exceptions.ServiceError) {
+	if len(clientID) > maxRegisteredAppClientIDLen {
+		return dtos.AppDTO{}, false, nil
+	}
+	appDTO, appErr := s.GetAppByClientIDAndAccountID(ctx, GetAppByClientIDAndAccountIDOptions{
+		RequestID: requestID,
+		ClientID:  clientID,
+		AccountID: accountID,
+	})
+	if appErr == nil {
+		return appDTO, true, nil
+	}
+	if appErr.Code == exceptions.CodeNotFound {
+		return dtos.AppDTO{}, false, nil
+	}
+	logger.ErrorContext(ctx, "Failed to get app by client ID", "serviceError", appErr)
+	return dtos.AppDTO{}, false, appErr
+}
+
 func (s *Services) resolveUserOAuthAuthClient(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -55,32 +80,25 @@ func (s *Services) resolveUserOAuthAuthClient(
 	authProvider database.AuthProvider,
 ) (resolvedUserOAuthClient, *exceptions.ServiceError) {
 	// Registered apps (varchar(22)) always take precedence; CIMD is the fallback when client_id is an HTTPS URL.
-	if len(opts.ClientID) <= maxRegisteredAppClientIDLen {
-		appDTO, appErr := s.GetAppByClientIDAndAccountID(ctx, GetAppByClientIDAndAccountIDOptions{
-			RequestID: opts.RequestID,
-			ClientID:  opts.ClientID,
-			AccountID: opts.AccountID,
-		})
-		if appErr == nil {
-			if !slices.Contains(appDTO.GrantTypes, database.GrantTypeAuthorizationCode) ||
-				!slices.Contains(appDTO.ResponseTypes, database.ResponseTypeCode) {
-				logger.WarnContext(ctx, "App does not support authorization_code flow")
-				return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
-			}
-			if !slices.Contains(appDTO.RedirectURIs, opts.RedirectURI) {
-				logger.WarnContext(ctx, "Redirect URI is not registered for app")
-				return resolvedUserOAuthClient{}, exceptions.NewError(exceptions.OAuthErrorInvalidRedirectURI, "Invalid redirect_uri")
-			}
-			if !slices.Contains(appDTO.AuthProviders, authProvider) {
-				logger.WarnContext(ctx, "Provider is not enabled for app", "provider", authProvider)
-				return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
-			}
-			return resolvedUserOAuthClient{appDTO: appDTO}, nil
+	appDTO, found, appErr := s.lookupRegisteredApp(ctx, logger, opts.RequestID, opts.AccountID, opts.ClientID)
+	if appErr != nil {
+		return resolvedUserOAuthClient{}, appErr
+	}
+	if found {
+		if !slices.Contains(appDTO.GrantTypes, database.GrantTypeAuthorizationCode) ||
+			!slices.Contains(appDTO.ResponseTypes, database.ResponseTypeCode) {
+			logger.WarnContext(ctx, "App does not support authorization_code flow")
+			return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
 		}
-		if appErr.Code != exceptions.CodeNotFound {
-			logger.ErrorContext(ctx, "Failed to get app by client ID", "serviceError", appErr)
-			return resolvedUserOAuthClient{}, appErr
+		if !slices.Contains(appDTO.RedirectURIs, opts.RedirectURI) {
+			logger.WarnContext(ctx, "Redirect URI is not registered for app")
+			return resolvedUserOAuthClient{}, exceptions.NewError(exceptions.OAuthErrorInvalidRedirectURI, "Invalid redirect_uri")
 		}
+		if !slices.Contains(appDTO.AuthProviders, authProvider) {
+			logger.WarnContext(ctx, "Provider is not enabled for app", "provider", authProvider)
+			return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
+		}
+		return resolvedUserOAuthClient{appDTO: appDTO}, nil
 	}
 
 	if !isCIMDClientIDCandidate(opts.ClientID) {
@@ -188,6 +206,32 @@ type resolveCIMDTokenClientOptions struct {
 	requiredGrant       string
 }
 
+func (opts OAuthLoginUserOptions) cimdClientAuth(requiredGrant string) resolveCIMDTokenClientOptions {
+	return resolveCIMDTokenClientOptions{
+		requestID:           opts.RequestID,
+		accountID:           opts.AccountID,
+		accountUsername:     opts.AccountUsername,
+		clientID:            opts.AppClientID,
+		clientAssertionType: opts.ClientAssertionType,
+		clientAssertion:     opts.ClientAssertion,
+		backendDomain:       opts.BackendDomain,
+		requiredGrant:       requiredGrant,
+	}
+}
+
+func (opts OAuthRefreshUserOptions) cimdClientAuth(requiredGrant string) resolveCIMDTokenClientOptions {
+	return resolveCIMDTokenClientOptions{
+		requestID:           opts.RequestID,
+		accountID:           opts.AccountID,
+		accountUsername:     opts.AccountUsername,
+		clientID:            opts.AppClientID,
+		clientAssertionType: opts.ClientAssertionType,
+		clientAssertion:     opts.ClientAssertion,
+		backendDomain:       opts.BackendDomain,
+		requiredGrant:       requiredGrant,
+	}
+}
+
 func (s *Services) resolveCIMDTokenClient(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -199,20 +243,13 @@ func (s *Services) resolveCIMDTokenClient(
 	}
 
 	// Registered apps (varchar(22)) keep precedence even when client_id is a short HTTPS URL.
-	if len(opts.clientID) <= maxRegisteredAppClientIDLen {
-		_, appErr := s.GetAppByClientIDAndAccountID(ctx, GetAppByClientIDAndAccountIDOptions{
-			RequestID: opts.requestID,
-			ClientID:  opts.clientID,
-			AccountID: opts.accountID,
-		})
-		if appErr == nil {
-			logger.WarnContext(ctx, "App claims required for registered client")
-			return resolvedUserOAuthClient{}, exceptions.NewUnauthorizedError()
-		}
-		if appErr.Code != exceptions.CodeNotFound {
-			logger.ErrorContext(ctx, "Failed to check registered app precedence", "serviceError", appErr)
-			return resolvedUserOAuthClient{}, appErr
-		}
+	_, found, appErr := s.lookupRegisteredApp(ctx, logger, opts.requestID, opts.accountID, opts.clientID)
+	if appErr != nil {
+		return resolvedUserOAuthClient{}, appErr
+	}
+	if found {
+		logger.WarnContext(ctx, "App claims required for registered client")
+		return resolvedUserOAuthClient{}, exceptions.NewUnauthorizedError()
 	}
 
 	cimd, cimdErr := s.ResolveCIMDClient(ctx, ResolveCIMDClientOptions{
@@ -228,7 +265,7 @@ func (s *Services) resolveCIMDTokenClient(
 		return resolvedUserOAuthClient{}, exceptions.NewForbiddenError()
 	}
 
-	issuerURL := fmt.Sprintf("https://%s.%s", opts.accountUsername, opts.backendDomain)
+	issuerURL := fmt.Sprintf("https://%s.%s", opts.accountUsername, utils.ProcessURL(opts.backendDomain))
 	tokenEndpointURL := issuerURL + paths.V1 + paths.AuthBase + paths.OAuthBase + paths.OAuthToken
 	jti, jtiTTL, authErr := verifyCIMDTokenAuth(cimd, verifyCIMDTokenAuthOptions{
 		ClientAssertionType: opts.clientAssertionType,
@@ -286,16 +323,7 @@ func (s *Services) resolveUserOAuthTokenClient(
 		return resolvedUserOAuthClient{appDTO: appDTO, scopes: appDTO.DefaultScopes}, nil
 	}
 
-	return s.resolveCIMDTokenClient(ctx, logger, resolveCIMDTokenClientOptions{
-		requestID:           opts.RequestID,
-		accountID:           opts.AccountID,
-		accountUsername:     opts.AccountUsername,
-		clientID:            opts.AppClientID,
-		clientAssertionType: opts.ClientAssertionType,
-		clientAssertion:     opts.ClientAssertion,
-		backendDomain:       opts.BackendDomain,
-		requiredGrant:       GrantTypeAuthorizationCode,
-	})
+	return s.resolveCIMDTokenClient(ctx, logger, opts.cimdClientAuth(GrantTypeAuthorizationCode))
 }
 
 type OAuthRefreshUserOptions struct {
@@ -332,16 +360,7 @@ func (s *Services) OAuthRefreshUser(
 	)
 	logger.InfoContext(ctx, "OAuth CIMD user refreshing token...")
 
-	client, serviceErr := s.resolveCIMDTokenClient(ctx, logger, resolveCIMDTokenClientOptions{
-		requestID:           opts.RequestID,
-		accountID:           opts.AccountID,
-		accountUsername:     opts.AccountUsername,
-		clientID:            opts.AppClientID,
-		clientAssertionType: opts.ClientAssertionType,
-		clientAssertion:     opts.ClientAssertion,
-		backendDomain:       opts.BackendDomain,
-		requiredGrant:       GrantTypeRefreshToken,
-	})
+	client, serviceErr := s.resolveCIMDTokenClient(ctx, logger, opts.cimdClientAuth(GrantTypeRefreshToken))
 	if serviceErr != nil {
 		return dtos.AuthDTO{}, serviceErr
 	}
@@ -427,6 +446,10 @@ func (s *Services) OAuthLoginUser(
 		logger.ErrorContext(ctx, "Failed to save external user", "serviceError", serviceErr)
 		return dtos.AuthDTO{}, serviceErr
 	}
+	if !userDTO.IsActive() {
+		logger.WarnContext(ctx, "User account is not active")
+		return dtos.AuthDTO{}, exceptions.NewForbiddenError()
+	}
 
 	return s.generateFullUserAuthDTO(
 		ctx,
@@ -478,8 +501,10 @@ func (s *Services) saveExtUser(
 				UserID:    userDTO.ID(),
 				Provider:  authProvider,
 			}); err != nil {
-				logger.ErrorContext(ctx, "Failed to create user auth provider", "error", err)
-				return dtos.UserDTO{}, exceptions.FromDBError(err)
+				if dbErr := exceptions.FromDBError(err); dbErr.Code != exceptions.CodeConflict {
+					logger.ErrorContext(ctx, "Failed to create user auth provider", "error", err)
+					return dtos.UserDTO{}, dbErr
+				}
 			}
 		}
 		if opts.appID > 0 {
@@ -497,8 +522,10 @@ func (s *Services) saveExtUser(
 					UserID:    userDTO.ID(),
 					AppID:     opts.appID,
 				}); err != nil {
-					logger.ErrorContext(ctx, "Failed to create app profile", "error", err)
-					return dtos.UserDTO{}, exceptions.FromDBError(err)
+					if dbErr := exceptions.FromDBError(err); dbErr.Code != exceptions.CodeConflict {
+						logger.ErrorContext(ctx, "Failed to create app profile", "error", err)
+						return dtos.UserDTO{}, dbErr
+					}
 				}
 			}
 		}

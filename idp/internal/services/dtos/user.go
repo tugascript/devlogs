@@ -21,10 +21,11 @@ type UserDTO struct {
 	Username string    `json:"username"`
 	DataDTO
 
-	id            int64
-	version       int32
-	emailVerified bool
-	password      string
+	id             int64
+	version        int32
+	emailVerified  bool
+	activityStatus database.ActivityStatus
+	password       string
 }
 
 func (u *UserDTO) ID() int64 {
@@ -43,6 +44,10 @@ func (u *UserDTO) EmailVerified() bool {
 	return u.emailVerified
 }
 
+func (u *UserDTO) IsActive() bool {
+	return u.activityStatus == database.ActivityStatusActive
+}
+
 func MapUserToDTO(user *database.User) (UserDTO, *exceptions.ServiceError) {
 	data := make(DataDTO)
 	if err := json.Unmarshal(user.UserData, &data); err != nil {
@@ -50,13 +55,14 @@ func MapUserToDTO(user *database.User) (UserDTO, *exceptions.ServiceError) {
 	}
 
 	return UserDTO{
-		id:            user.ID,
-		PublicID:      user.PublicID,
-		Email:         user.Email,
-		Username:      user.Username,
-		DataDTO:       data,
-		version:       user.Version,
-		emailVerified: user.EmailVerified,
-		password:      user.Password.String,
+		id:             user.ID,
+		PublicID:       user.PublicID,
+		Email:          user.Email,
+		Username:       user.Username,
+		DataDTO:        data,
+		version:        user.Version,
+		emailVerified:  user.EmailVerified,
+		activityStatus: user.ActivityStatus,
+		password:       user.Password.String,
 	}, nil
 }

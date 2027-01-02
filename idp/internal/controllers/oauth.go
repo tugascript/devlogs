@@ -94,6 +94,23 @@ func (c *Controllers) AccountOAuthURL(ctx fiber.Ctx) error {
 	return ctx.Redirect().Status(fiber.StatusFound).To(oAuthURL)
 }
 
+func sanitizeOAuthCallbackError(raw string) string {
+	switch raw {
+	case "":
+		return exceptions.OAuthErrorInvalidRequest
+	case exceptions.OAuthErrorInvalidRequest,
+		exceptions.OAuthErrorUnauthorizedClient,
+		exceptions.OAuthErrorAccessDenied,
+		exceptions.OAuthErrorUnsupportedResponseType,
+		exceptions.OAuthErrorInvalidScope,
+		exceptions.OAuthErrorServerError,
+		"temporarily_unavailable":
+		return raw
+	default:
+		return exceptions.OAuthErrorAccessDenied
+	}
+}
+
 func (c *Controllers) redirectOAuthCallback(logger *slog.Logger, ctx fiber.Ctx, result services.OAuthCallbackResult) error {
 	target := fmt.Sprintf("https://%s/auth/callback?%s", c.frontendDomain, result.QueryParams)
 	if result.RedirectURI != "" {
@@ -104,8 +121,8 @@ func (c *Controllers) redirectOAuthCallback(logger *slog.Logger, ctx fiber.Ctx, 
 		existing := callback.Query()
 		if parsedParams, err := url.ParseQuery(result.QueryParams); err == nil {
 			for k, values := range parsedParams {
-				for _, v := range values {
-					existing.Add(k, v)
+				if len(values) > 0 {
+					existing.Set(k, values[0])
 				}
 			}
 		}
@@ -124,7 +141,7 @@ func (c *Controllers) redirectUserOAuthError(logger *slog.Logger, ctx fiber.Ctx,
 	if result.RequestState != "" {
 		qParams.Add("state", result.RequestState)
 	}
-	qParams.Add("iss", fmt.Sprintf("https://%s.%s", result.AccountUsername, c.backendDomain))
+	qParams.Add("iss", fmt.Sprintf("https://%s.%s", result.AccountUsername, utils.ProcessURL(c.backendDomain)))
 	return c.redirectOAuthCallback(logger, ctx, services.OAuthCallbackResult{
 		RedirectURI: result.RedirectURI,
 		QueryParams: qParams.Encode(),
@@ -166,10 +183,7 @@ func (c *Controllers) AccountOAuthCallback(ctx fiber.Ctx) error {
 		State: ctx.Query("state"),
 	}
 	if err := c.validate.StructCtx(ctx.Context(), &qPrms); err != nil {
-		errQuery := ctx.Query("error")
-		if errQuery == "" {
-			errQuery = exceptions.OAuthErrorInvalidRequest
-		}
+		errQuery := sanitizeOAuthCallbackError(ctx.Query("error"))
 		if qPrms.State != "" {
 			if result := c.services.ResolveOAuthErrorCallback(ctx.Context(), services.ResolveOAuthErrorCallbackOptions{
 				RequestID: requestID,
@@ -211,10 +225,7 @@ func (c *Controllers) AccountAppleCallback(ctx fiber.Ctx) error {
 		return c.errorCallback(logger, ctx, body.State, exceptions.OAuthErrorInvalidRequest)
 	}
 	if err := c.validate.StructCtx(ctx.Context(), body); err != nil {
-		errQuery := ctx.FormValue("error")
-		if errQuery == "" {
-			errQuery = exceptions.OAuthErrorInvalidRequest
-		}
+		errQuery := sanitizeOAuthCallbackError(ctx.FormValue("error"))
 		if body.State != "" {
 			if result := c.services.ResolveOAuthErrorCallback(ctx.Context(), services.ResolveOAuthErrorCallbackOptions{
 				RequestID: requestID,

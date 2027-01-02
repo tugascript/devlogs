@@ -23,6 +23,7 @@ import (
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/tokens"
 	"github.com/tugascript/devlogs/idp/internal/services"
+	"github.com/tugascript/devlogs/idp/internal/services/dtos"
 	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
@@ -258,6 +259,47 @@ func (c *Controllers) userPasswordToken(ctx fiber.Ctx, requestID string) error {
 	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
 }
 
+func (c *Controllers) resolveUserTokenClient(
+	ctx fiber.Ctx,
+	logger *slog.Logger,
+	formClientID string,
+	requireClientID bool,
+) (clientID string, appVersion int32, hasAppClaims bool, ok bool) {
+	appClaims, appErr := getAppClaims(ctx)
+	hasAppClaims = appErr == nil
+	if requireClientID && !hasAppClaims && formClientID == "" {
+		_ = oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+		return "", 0, false, false
+	}
+	if hasAppClaims && (!requireClientID || formClientID != "") && formClientID != appClaims.ClientID {
+		_ = oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
+		return "", 0, false, false
+	}
+	clientID = formClientID
+	if hasAppClaims {
+		clientID = appClaims.ClientID
+	}
+	return clientID, appClaims.Version, hasAppClaims, true
+}
+
+func (c *Controllers) writeUserTokenResponse(
+	logger *slog.Logger,
+	ctx fiber.Ctx,
+	clientID string,
+	authDTO *dtos.AuthDTO,
+) error {
+	if authDTO.RefreshToken != "" {
+		c.saveUserOAuthRefreshCookie(ctx, saveUserOAuthRefreshCookieOptions{
+			clientID:            clientID,
+			refreshToken:        authDTO.RefreshToken,
+			refreshTokenIdleTtl: int32(c.services.GetRefreshTTL()),
+		})
+	}
+	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
+	logResponse(logger, ctx, fiber.StatusOK)
+	return ctx.Status(fiber.StatusOK).JSON(authDTO)
+}
+
 func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 	logger := c.buildLogger(requestID, usersOAuthLocation, "userRefreshToken")
 
@@ -274,22 +316,13 @@ func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 		ClientAssertion:     ctx.FormValue("client_assertion"),
 	}
 
-	appClaims, appErr := getAppClaims(ctx)
-	hasAppClaims := appErr == nil
-	if !hasAppClaims && body.ClientID == "" {
-		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
-	}
-	if hasAppClaims && body.ClientID != "" && body.ClientID != appClaims.ClientID {
-		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
+	clientID, appVersion, hasAppClaims, ok := c.resolveUserTokenClient(ctx, logger, body.ClientID, true)
+	if !ok {
+		return nil
 	}
 
 	if err := c.validate.StructCtx(ctx.Context(), &body); err != nil {
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
-	}
-
-	clientID := body.ClientID
-	if hasAppClaims {
-		clientID = appClaims.ClientID
 	}
 
 	authDTO, serviceErr := c.services.OAuthRefreshUser(ctx.Context(), services.OAuthRefreshUserOptions{
@@ -297,7 +330,7 @@ func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 		AccountID:           accountID,
 		AccountUsername:     accountUsername,
 		AppClientID:         clientID,
-		AppVersion:          appClaims.Version,
+		AppVersion:          appVersion,
 		HasAppClaims:        hasAppClaims,
 		Token:               body.RefreshToken,
 		ClientAssertionType: body.ClientAssertionType,
@@ -308,17 +341,7 @@ func (c *Controllers) userRefreshToken(ctx fiber.Ctx, requestID string) error {
 		return userOAuthTokenErrorResponse(logger, ctx, serviceErr)
 	}
 
-	if authDTO.RefreshToken != "" {
-		c.saveUserOAuthRefreshCookie(ctx, saveUserOAuthRefreshCookieOptions{
-			clientID:            clientID,
-			refreshToken:        authDTO.RefreshToken,
-			refreshTokenIdleTtl: int32(c.services.GetRefreshTTL()),
-		})
-	}
-
-	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
-	logResponse(logger, ctx, fiber.StatusOK)
-	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
+	return c.writeUserTokenResponse(logger, ctx, clientID, &authDTO)
 }
 
 func (c *Controllers) UsersOAuthAuth(ctx fiber.Ctx) error {
@@ -400,10 +423,9 @@ func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string
 		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
 	}
 
-	appClaims, appErr := getAppClaims(ctx)
-	hasAppClaims := appErr == nil
-	if hasAppClaims && body.ClientID != appClaims.ClientID {
-		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidClient)
+	clientID, appVersion, hasAppClaims, ok := c.resolveUserTokenClient(ctx, logger, body.ClientID, false)
+	if !ok {
+		return nil
 	}
 
 	authDTO, servicesErr := c.services.OAuthLoginUser(
@@ -414,8 +436,8 @@ func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string
 			ChallengeVerifier:   body.CodeVerifier,
 			AccountID:           accountID,
 			AccountUsername:     accountUsername,
-			AppClientID:         body.ClientID,
-			AppVersion:          appClaims.Version,
+			AppClientID:         clientID,
+			AppVersion:          appVersion,
 			HasAppClaims:        hasAppClaims,
 			RedirectURI:         body.RedirectURI,
 			ClientAssertionType: body.ClientAssertionType,
@@ -427,17 +449,7 @@ func (c *Controllers) userAuthorizationCodeToken(ctx fiber.Ctx, requestID string
 		return userOAuthTokenErrorResponse(logger, ctx, servicesErr)
 	}
 
-	if authDTO.RefreshToken != "" {
-		c.saveUserOAuthRefreshCookie(ctx, saveUserOAuthRefreshCookieOptions{
-			clientID:            body.ClientID,
-			refreshToken:        authDTO.RefreshToken,
-			refreshTokenIdleTtl: int32(c.services.GetRefreshTTL()),
-		})
-	}
-
-	ctx.Set(fiber.HeaderCacheControl, cacheControlNoStore)
-	logResponse(logger, ctx, fiber.StatusOK)
-	return ctx.Status(fiber.StatusOK).JSON(&authDTO)
+	return c.writeUserTokenResponse(logger, ctx, clientID, &authDTO)
 }
 
 func (c *Controllers) UsersOAuthToken(ctx fiber.Ctx) error {

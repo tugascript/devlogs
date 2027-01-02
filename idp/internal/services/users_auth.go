@@ -938,6 +938,10 @@ func (s *Services) RefreshUserAccess(
 		logger.WarnContext(ctx, "User version mismatch", "claimsVersion", userClaims.UserVersion, "userVersion", userVersion)
 		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
 	}
+	if !userDTO.IsActive() {
+		logger.WarnContext(ctx, "User account is not active")
+		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+	}
 
 	var appDTO dtos.AppDTO
 	if opts.IsCIMD {
