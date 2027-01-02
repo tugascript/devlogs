@@ -13,3 +13,13 @@ type OAuthQueryParams struct {
 	ChallengeMethod string `validate:"omitempty,oneof=plain s256 S256"`
 	State           string `validate:"required,min=1"`
 }
+
+type UserOAuthQueryParams struct {
+	ClientID        string `validate:"required,min=1,max=2048"`
+	Provider        string `validate:"required,oneof=apple facebook github google microsoft"`
+	ResponseType    string `validate:"required,eq=code"`
+	RedirectURI     string `validate:"required,uri"`
+	Challenge       string `validate:"required,min=1"`
+	ChallengeMethod string `validate:"required,eq=S256"`
+	State           string `validate:"required,min=1"`
+}

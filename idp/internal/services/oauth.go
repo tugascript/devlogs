@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -39,96 +38,6 @@ const (
 
 var oauthScopes = []oauth.Scope{oauth.ScopeProfile}
 
-type ImplicitOAuthAuthorizationOptions struct {
-	RequestID       string
-	AccountID       int64
-	AccountUsername string
-	BackendDomain   string
-	ClientID        string
-	RedirectURI     string
-	Nonce           string
-	UserClaims      tokens.UserAuthClaims
-	AppClaims       tokens.AppClaims
-}
-
-func (s *Services) ImplicitOAuthAuthorization(
-	ctx context.Context,
-	opts ImplicitOAuthAuthorizationOptions,
-) (string, *exceptions.ServiceError) {
-	logger := s.buildLogger(opts.RequestID, oauthLocation, "ImplicitOAuthAuthorization").With(
-		"clientId", opts.ClientID,
-		"accountId", opts.AccountID,
-	)
-	if opts.ClientID == "" || opts.ClientID != opts.AppClaims.ClientID || opts.Nonce == "" {
-		return "", exceptions.NewUnauthorizedError()
-	}
-
-	appDTO, serviceErr := s.GetAppByClientIDVersionAndAccountID(ctx, GetAppByClientIDVersionAndAccountIDOptions{
-		RequestID: opts.RequestID,
-		ClientID:  opts.ClientID,
-		Version:   opts.AppClaims.Version,
-		AccountID: opts.AccountID,
-	})
-	if serviceErr != nil {
-		return "", serviceErr
-	}
-	if !slices.Contains(appDTO.GrantTypes, database.GrantTypeImplicit) ||
-		!slices.Contains(appDTO.ResponseTypes, database.ResponseTypeIDToken) {
-		return "", exceptions.NewForbiddenError()
-	}
-	if !slices.Contains(appDTO.RedirectURIs, opts.RedirectURI) {
-		return "", exceptions.NewForbiddenError()
-	}
-
-	if _, serviceErr := s.GetUserByPublicIDAndVersion(ctx, GetUserByPublicIDAndVersionOptions{
-		RequestID: opts.RequestID,
-		PublicID:  opts.UserClaims.UserID,
-		Version:   opts.UserClaims.UserVersion,
-		AccountID: opts.AccountID,
-	}); serviceErr != nil {
-		return "", serviceErr
-	}
-
-	ttl := int64(appDTO.IDTokenTTL)
-	if ttl <= 0 {
-		ttl = s.jwt.GetAccessTTL()
-	}
-	token, err := tokens.CreateUserIDToken(tokens.UserIDTokenOptions{
-		Issuer:       fmt.Sprintf("https://%s.%s", opts.AccountUsername, utils.ProcessURL(opts.BackendDomain)),
-		ClientID:     appDTO.ClientID,
-		UserPublicID: opts.UserClaims.UserID,
-		Nonce:        opts.Nonce,
-		TTL:          time.Second * time.Duration(ttl),
-	})
-	if err != nil {
-		logger.ErrorContext(ctx, "Failed to create user ID token", "error", err)
-		return "", exceptions.NewInternalServerError()
-	}
-
-	signedToken, serviceErr := s.crypto.SignToken(ctx, crypto.SignTokenOptions{
-		RequestID: opts.RequestID,
-		Token:     token,
-		GetJWKfn: s.BuildGetEncryptedAccountJWKFn(ctx, BuildGetEncryptedAccountJWKFnOptions{
-			RequestID: opts.RequestID,
-			KeyType:   database.TokenKeyTypeIDToken,
-			AccountID: opts.AccountID,
-		}),
-		GetDecryptDEKfn: s.BuildGetDecAccountDEKFn(ctx, BuildGetDecAccountDEKFnOptions{
-			RequestID: opts.RequestID,
-			AccountID: opts.AccountID,
-		}),
-		GetEncryptDEKfn: s.BuildGetEncAccountDEKfn(ctx, BuildGetEncAccountDEKOptions{
-			RequestID: opts.RequestID,
-			AccountID: opts.AccountID,
-		}),
-		StoreFN: s.BuildUpdateJWKDEKFn(ctx, BuildUpdateJWKDEKFnOptions{RequestID: opts.RequestID}),
-	})
-	if serviceErr != nil {
-		return "", serviceErr
-	}
-	return signedToken, nil
-}
-
 type AccountOAuthURLOptions struct {
 	RequestID       string
 	Provider        string
@@ -136,6 +45,29 @@ type AccountOAuthURLOptions struct {
 	Challenge       string
 	ChallengeMethod string
 	State           string
+}
+
+func (s *Services) getExternalOAuthAuthorizationURL(
+	ctx context.Context,
+	logger *slog.Logger,
+	provider string,
+	authUrlOpts oauth.AuthorizationURLOptions,
+) (string, string, *exceptions.ServiceError) {
+	switch provider {
+	case AuthProviderApple:
+		return s.oauthProviders.GetAppleAuthorizationURL(ctx, authUrlOpts)
+	case AuthProviderFacebook:
+		return s.oauthProviders.GetFacebookAuthorizationURL(ctx, authUrlOpts)
+	case AuthProviderGitHub:
+		return s.oauthProviders.GetGithubAuthorizationURL(ctx, authUrlOpts)
+	case AuthProviderGoogle:
+		return s.oauthProviders.GetGoogleAuthorizationURL(ctx, authUrlOpts)
+	case AuthProviderMicrosoft:
+		return s.oauthProviders.GetMicrosoftAuthorizationURL(ctx, authUrlOpts)
+	default:
+		logger.ErrorContext(ctx, "Provider must be 'apple', 'facebook', 'github', 'google' and 'microsoft'")
+		return "", "", exceptions.NewInternalServerError()
+	}
 }
 
 func (s *Services) AccountOAuthURL(ctx context.Context, opts AccountOAuthURLOptions) (string, *exceptions.ServiceError) {
@@ -155,22 +87,7 @@ func (s *Services) AccountOAuthURL(ctx context.Context, opts AccountOAuthURLOpti
 		Scopes:      oauthScopes,
 		RedirectURL: opts.RedirectURL,
 	}
-	var oauthUrl, state string
-	switch opts.Provider {
-	case AuthProviderApple:
-		oauthUrl, state, serviceErr = s.oauthProviders.GetAppleAuthorizationURL(ctx, authUrlOpts)
-	case AuthProviderFacebook:
-		oauthUrl, state, serviceErr = s.oauthProviders.GetFacebookAuthorizationURL(ctx, authUrlOpts)
-	case AuthProviderGitHub:
-		oauthUrl, state, serviceErr = s.oauthProviders.GetGithubAuthorizationURL(ctx, authUrlOpts)
-	case AuthProviderGoogle:
-		oauthUrl, state, serviceErr = s.oauthProviders.GetGoogleAuthorizationURL(ctx, authUrlOpts)
-	case AuthProviderMicrosoft:
-		oauthUrl, state, serviceErr = s.oauthProviders.GetMicrosoftAuthorizationURL(ctx, authUrlOpts)
-	default:
-		logger.ErrorContext(ctx, "Provider must be 'apple', 'facebook', 'github', 'google' and 'microsoft'")
-		return "", exceptions.NewInternalServerError()
-	}
+	oauthUrl, state, serviceErr := s.getExternalOAuthAuthorizationURL(ctx, logger, opts.Provider, authUrlOpts)
 	if serviceErr != nil {
 		logger.ErrorContext(ctx, "Failed to get authorization url or State", "error", serviceErr)
 		return "", serviceErr
@@ -247,7 +164,7 @@ func (s *Services) extOAuthToken(
 	}
 	if serviceErr != nil {
 		logger.WarnContext(ctx, "Failed to get oauth access token", "error", serviceErr)
-		return "", cache.OAuthStateData{}, serviceErr
+		return "", stateData, serviceErr
 	}
 
 	logger.InfoContext(ctx, "Got access token successfully")
@@ -367,18 +284,110 @@ func (s *Services) saveExtAccount(
 	return accountDto, nil
 }
 
+type OAuthCallbackResult struct {
+	QueryParams     string
+	RedirectURI     string
+	RequestState    string
+	AccountUsername string
+}
+
+func oauthCallbackBase(stateData cache.OAuthStateData) OAuthCallbackResult {
+	return OAuthCallbackResult{
+		RedirectURI:     stateData.RedirectURI,
+		RequestState:    stateData.RequestState,
+		AccountUsername: stateData.AccountUsername,
+	}
+}
+
+type ResolveOAuthErrorCallbackOptions struct {
+	RequestID string
+	Provider  string
+	State     string
+}
+
+func (s *Services) ResolveOAuthErrorCallback(
+	ctx context.Context,
+	opts ResolveOAuthErrorCallbackOptions,
+) OAuthCallbackResult {
+	if opts.State == "" {
+		return OAuthCallbackResult{}
+	}
+	logger := s.buildLogger(opts.RequestID, oauthLocation, "ResolveOAuthErrorCallback").With(
+		"Provider", opts.Provider,
+	)
+	stateData, found, err := s.cache.GetOAuthState(ctx, cache.GetOAuthStateOptions{
+		RequestID: opts.RequestID,
+		State:     opts.State,
+	})
+	if err != nil {
+		logger.ErrorContext(ctx, "Failed to load OAuth state for error callback", "error", err)
+		return OAuthCallbackResult{}
+	}
+	if !found || stateData.Provider != opts.Provider {
+		return OAuthCallbackResult{}
+	}
+	return oauthCallbackBase(stateData)
+}
+
+type completeExtOAuthCallbackOptions struct {
+	requestID     string
+	provider      string
+	email         string
+	givenName     string
+	familyName    string
+	stateData     cache.OAuthStateData
+	backendDomain string
+}
+
+func (s *Services) completeExtOAuthCallback(
+	ctx context.Context,
+	logger *slog.Logger,
+	opts completeExtOAuthCallbackOptions,
+) (OAuthCallbackResult, *exceptions.ServiceError) {
+	base := oauthCallbackBase(opts.stateData)
+	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
+		RequestID:       opts.requestID,
+		Email:           opts.email,
+		GivenName:       opts.givenName,
+		FamilyName:      opts.familyName,
+		Provider:        opts.provider,
+		Challenge:       opts.stateData.Challenge,
+		AccountID:       opts.stateData.AccountID,
+		AccountUsername: opts.stateData.AccountUsername,
+		AppClientID:     opts.stateData.AppClientID,
+		AppVersion:      opts.stateData.AppVersion,
+		RedirectURI:     opts.stateData.RedirectURI,
+		IsCIMD:          opts.stateData.IsCIMD,
+	})
+	if err != nil {
+		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
+		return base, exceptions.NewInternalServerError()
+	}
+
+	queryParams := make(url.Values)
+	queryParams.Add("code", code)
+	queryParams.Add("state", opts.stateData.RequestState)
+	if opts.stateData.RedirectURI != "" {
+		queryParams.Add("iss", fmt.Sprintf("https://%s.%s", opts.stateData.AccountUsername, utils.ProcessURL(opts.backendDomain)))
+	}
+	base.QueryParams = queryParams.Encode()
+	logger.InfoContext(ctx, "Generated OAuth code successfully")
+	return base, nil
+}
+
 type ExtLoginAccountOptions struct {
-	RequestID   string
-	Provider    string
-	Code        string
-	State       string
-	RedirectURL string
+	RequestID     string
+	Provider      string
+	Code          string
+	State         string
+	RedirectURL   string
+	BackendDomain string
 }
 
 func (s *Services) ExtLoginAccount(
 	ctx context.Context,
 	opts ExtLoginAccountOptions,
-) (string, *exceptions.ServiceError) {
+) (OAuthCallbackResult, *exceptions.ServiceError) {
 	logger := s.buildLogger(opts.RequestID, oauthLocation, "ExtLoginAccount").With(
 		"Provider", opts.Provider,
 	)
@@ -392,7 +401,7 @@ func (s *Services) ExtLoginAccount(
 		redirectURL: opts.RedirectURL,
 	})
 	if serviceErr != nil {
-		return "", serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 
 	userData, serviceErr := s.extOAuthUser(ctx, logger, extOAuthUserOptions{
@@ -401,42 +410,34 @@ func (s *Services) ExtLoginAccount(
 		token:     token,
 	})
 	if serviceErr != nil {
-		return "", serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 
-	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
-		RequestID:  opts.RequestID,
-		Email:      userData.Email,
-		GivenName:  userData.FirstName,
-		FamilyName: userData.LastName,
-		Provider:   opts.Provider,
-		Challenge:  stateData.Challenge,
+	return s.completeExtOAuthCallback(ctx, logger, completeExtOAuthCallbackOptions{
+		requestID:     opts.RequestID,
+		provider:      opts.Provider,
+		email:         userData.Email,
+		givenName:     userData.FirstName,
+		familyName:    userData.LastName,
+		stateData:     stateData,
+		backendDomain: opts.BackendDomain,
 	})
-	if err != nil {
-		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
-		return "", exceptions.NewInternalServerError()
-	}
-
-	queryParams := make(url.Values)
-	queryParams.Add("code", code)
-	queryParams.Add("state", stateData.RequestState)
-	logger.InfoContext(ctx, "Generated OAuth code successfully")
-	return queryParams.Encode(), nil
 }
 
 type AppleLoginAccountOptions struct {
-	RequestID string
-	FirstName string
-	LastName  string
-	Email     string
-	Code      string
-	State     string
+	RequestID     string
+	FirstName     string
+	LastName      string
+	Email         string
+	Code          string
+	State         string
+	BackendDomain string
 }
 
 func (s *Services) AppleLoginAccount(
 	ctx context.Context,
 	opts AppleLoginAccountOptions,
-) (string, *exceptions.ServiceError) {
+) (OAuthCallbackResult, *exceptions.ServiceError) {
 	logger := s.buildLogger(opts.RequestID, oauthLocation, "AppleLoginAccount").With(
 		"firstName", opts.FirstName,
 		"lastName", opts.LastName,
@@ -449,11 +450,18 @@ func (s *Services) AppleLoginAccount(
 	})
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to verify oauth State", "error", err)
-		return "", exceptions.NewInternalServerError()
+		return OAuthCallbackResult{}, exceptions.NewInternalServerError()
 	}
 	if !found {
 		logger.WarnContext(ctx, "OAuth State is invalid")
-		return "", exceptions.NewValidationError("OAuth State is invalid")
+		return OAuthCallbackResult{}, exceptions.NewValidationError("OAuth State is invalid")
+	}
+	if stateData.Provider != AuthProviderApple {
+		logger.WarnContext(ctx, "OAuth State provider does not match",
+			"expectedProvider", AuthProviderApple,
+			"actualProvider", stateData.Provider,
+		)
+		return OAuthCallbackResult{}, exceptions.NewValidationError("OAuth State provider does not match")
 	}
 
 	idToken, serviceErr := s.oauthProviders.GetAppleIDToken(ctx, oauth.AccessTokenOptions{
@@ -463,7 +471,7 @@ func (s *Services) AppleLoginAccount(
 	})
 	if serviceErr != nil {
 		logger.WarnContext(ctx, "Failed to get apple AccountID token", "error", serviceErr)
-		return "", serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 
 	ok, serviceErr := s.oauthProviders.ValidateAppleIDToken(ctx, oauth.ValidateAppleIDTokenOptions{
@@ -473,31 +481,22 @@ func (s *Services) AppleLoginAccount(
 	})
 	if serviceErr != nil {
 		logger.ErrorContext(ctx, "Failed to validate apple AccountID token", "error", serviceErr)
-		return "", serviceErr
+		return oauthCallbackBase(stateData), serviceErr
 	}
 	if !ok {
 		logger.WarnContext(ctx, "Apple account is not verified")
-		return "", exceptions.NewUnauthorizedError()
+		return oauthCallbackBase(stateData), exceptions.NewUnauthorizedError()
 	}
 
-	code, err := s.cache.GenerateOAuthCode(ctx, cache.GenerateOAuthCodeOptions{
-		RequestID:  opts.RequestID,
-		Email:      opts.Email,
-		GivenName:  opts.FirstName,
-		FamilyName: opts.LastName,
-		Provider:   AuthProviderApple,
-		Challenge:  stateData.Challenge,
+	return s.completeExtOAuthCallback(ctx, logger, completeExtOAuthCallbackOptions{
+		requestID:     opts.RequestID,
+		provider:      AuthProviderApple,
+		email:         opts.Email,
+		givenName:     opts.FirstName,
+		familyName:    opts.LastName,
+		stateData:     stateData,
+		backendDomain: opts.BackendDomain,
 	})
-	if err != nil {
-		logger.ErrorContext(ctx, "Failed to generate OAuth code", "error", err)
-		return "", exceptions.NewInternalServerError()
-	}
-
-	queryParams := make(url.Values)
-	queryParams.Add("code", code)
-	queryParams.Add("state", stateData.RequestState)
-	logger.InfoContext(ctx, "Generated OAuth code successfully")
-	return queryParams.Encode(), nil
 }
 
 type OAuthLoginAccountOptions struct {

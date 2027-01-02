@@ -23,17 +23,29 @@ func buildOAuthStateKey(state string) string {
 }
 
 type SaveOAuthStateDataOptions struct {
-	RequestID    string
-	State        string
-	Provider     string
-	RequestState string
-	Challenge    string
+	RequestID       string
+	State           string
+	Provider        string
+	RequestState    string
+	Challenge       string
+	AccountID       int64
+	AccountUsername string
+	AppClientID     string
+	AppVersion      int32
+	RedirectURI     string
+	IsCIMD          bool
 }
 
 type OAuthStateData struct {
-	Provider     string `json:"provider"`
-	RequestState string `json:"request_state"`
-	Challenge    string `json:"challenge"`
+	Provider        string `json:"provider"`
+	RequestState    string `json:"request_state"`
+	Challenge       string `json:"challenge"`
+	AccountID       int64  `json:"account_id,omitempty"`
+	AccountUsername string `json:"account_username,omitempty"`
+	AppClientID     string `json:"app_client_id,omitempty"`
+	AppVersion      int32  `json:"app_version,omitempty"`
+	RedirectURI     string `json:"redirect_uri,omitempty"`
+	IsCIMD          bool   `json:"is_cimd,omitempty"`
 }
 
 func (c *Cache) SaveOAuthStateData(ctx context.Context, opts SaveOAuthStateDataOptions) error {
@@ -45,9 +57,15 @@ func (c *Cache) SaveOAuthStateData(ctx context.Context, opts SaveOAuthStateDataO
 	logger.DebugContext(ctx, "Adding OAuth state...")
 
 	data := OAuthStateData{
-		Provider:     opts.Provider,
-		RequestState: opts.RequestState,
-		Challenge:    opts.Challenge,
+		Provider:        opts.Provider,
+		RequestState:    opts.RequestState,
+		Challenge:       opts.Challenge,
+		AccountID:       opts.AccountID,
+		AccountUsername: opts.AccountUsername,
+		AppClientID:     opts.AppClientID,
+		AppVersion:      opts.AppVersion,
+		RedirectURI:     opts.RedirectURI,
+		IsCIMD:          opts.IsCIMD,
 	}
 	dataBytes, err := json.Marshal(data)
 	if err != nil {
@@ -55,7 +73,7 @@ func (c *Cache) SaveOAuthStateData(ctx context.Context, opts SaveOAuthStateDataO
 		return err
 	}
 
-	return c.storage.SetWithContext(
+	return c.kv().SetWithContext(
 		ctx,
 		buildOAuthStateKey(opts.State),
 		dataBytes,
@@ -79,8 +97,7 @@ func (c *Cache) GetOAuthState(
 	})
 	logger.DebugContext(ctx, "Getting OAuth state...")
 	key := buildOAuthStateKey(opts.State)
-	valByte, err := c.storage.GetWithContext(ctx, key)
-
+	valByte, err := c.getDel(ctx, key)
 	if err != nil {
 		logger.ErrorContext(ctx, "Error verifying OAuth state", "error", err)
 		return OAuthStateData{}, false, err
@@ -93,10 +110,6 @@ func (c *Cache) GetOAuthState(
 	var data OAuthStateData
 	if err := json.Unmarshal(valByte, &data); err != nil {
 		logger.ErrorContext(ctx, "Error unmarshalling OAuth state data", "error", err)
-		return OAuthStateData{}, false, err
-	}
-	if err := c.storage.DeleteWithContext(ctx, key); err != nil {
-		logger.ErrorContext(ctx, "Error deleting OAuth state", "error", err)
 		return OAuthStateData{}, false, err
 	}
 

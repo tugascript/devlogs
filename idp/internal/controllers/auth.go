@@ -24,6 +24,7 @@ func (c *Controllers) saveAccountRefreshCookie(ctx fiber.Ctx, token string) {
 		Name:     c.cookieName + refreshCookieSuffix,
 		Value:    token,
 		Path:     paths.V1,
+		Domain:   c.backendDomain,
 		HTTPOnly: true,
 		SameSite: fiber.CookieSameSiteNoneMode,
 		Secure:   true,
@@ -35,7 +36,8 @@ func (c *Controllers) clearAccountRefreshCookie(ctx fiber.Ctx) {
 	ctx.Cookie(&fiber.Cookie{
 		Name:     c.cookieName + refreshCookieSuffix,
 		Value:    "",
-		Path:     paths.V1 + paths.AuthBase,
+		Path:     paths.V1,
+		Domain:   c.backendDomain,
 		HTTPOnly: true,
 		Secure:   true,
 		SameSite: fiber.CookieSameSiteNoneMode,

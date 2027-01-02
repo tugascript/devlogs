@@ -12,6 +12,7 @@ import (
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
 	"github.com/tugascript/devlogs/idp/internal/providers/cache"
 	"github.com/tugascript/devlogs/idp/internal/services/dtos"
+	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
 const wellKnownLocation = "well_known"
@@ -108,4 +109,15 @@ func (s *Services) WellKnownOIDCConfigurationWithCache(
 
 	logger.InfoContext(ctx, "Added well known OIDC configuration to cache successfully")
 	return wellKnownOIDCConfigDTO, etag, nil
+}
+
+func (s *Services) WellKnownOAuthAuthorizationServer(
+	ctx context.Context,
+	opts WellKnownOIDCConfigurationWithCacheOptions,
+) (dtos.WellKnownOAuthAuthorizationServerDTO, string, *exceptions.ServiceError) {
+	configDTO, etag, serviceErr := s.WellKnownOIDCConfigurationWithCache(ctx, opts)
+	if serviceErr != nil {
+		return dtos.WellKnownOAuthAuthorizationServerDTO{}, "", serviceErr
+	}
+	return dtos.NewWellKnownOAuthAuthorizationServerDTO(configDTO), utils.GenerateETag([]byte("oauth-as:" + etag)), nil
 }

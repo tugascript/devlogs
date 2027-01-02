@@ -41,6 +41,7 @@ type Services struct {
 	hmacSecretExpDays             time.Duration
 	accountDomainVerificationHost string
 	accountDomainVerificationTTL  time.Duration
+	cimdFlights                   cimdFlightGroup
 }
 
 func NewServices(

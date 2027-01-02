@@ -866,6 +866,7 @@ type RefreshUserAccessOptions struct {
 	AppVersion      int32
 	AccountUsername string
 	Token           string
+	IsCIMD          bool
 }
 
 func (s *Services) RefreshUserAccess(
@@ -892,6 +893,10 @@ func (s *Services) RefreshUserAccess(
 	}
 	if appClaims.ClientID != opts.AppClientID {
 		logger.WarnContext(ctx, "Invalid app client ID", "tokenAppClientId", appClaims.ClientID, "appClientId", opts.AppClientID)
+		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+	}
+	if opts.IsCIMD && appClaims.Version != 0 {
+		logger.WarnContext(ctx, "Invalid app version for CIMD client", "tokenAppVersion", appClaims.Version)
 		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
 	}
 
@@ -933,35 +938,45 @@ func (s *Services) RefreshUserAccess(
 		logger.WarnContext(ctx, "User version mismatch", "claimsVersion", userClaims.UserVersion, "userVersion", userVersion)
 		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
 	}
-
-	appDTO, serviceErr := s.GetAppByClientIDVersionAndAccountID(ctx, GetAppByClientIDVersionAndAccountIDOptions{
-		RequestID: opts.RequestID,
-		AccountID: opts.AccountID,
-		ClientID:  appClaims.ClientID,
-		Version:   appClaims.Version,
-	})
-	if serviceErr != nil {
-		if serviceErr.Code == exceptions.CodeNotFound {
-			logger.WarnContext(ctx, "App not found")
-			return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
-		}
-
-		logger.ErrorContext(ctx, "Failed to get app by ID", "error", serviceErr)
-		return dtos.AuthDTO{}, serviceErr
+	if !userDTO.IsActive() {
+		logger.WarnContext(ctx, "User account is not active")
+		return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
 	}
 
-	if _, err := s.database.FindAppProfileByAppIDAndUserID(ctx, database.FindAppProfileByAppIDAndUserIDParams{
-		AppID:  appDTO.ID(),
-		UserID: userDTO.ID(),
-	}); err != nil {
-		serviceErr := exceptions.FromDBError(err)
-		if serviceErr.Code == exceptions.CodeNotFound {
-			logger.WarnContext(ctx, "App profile not found")
-			return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+	var appDTO dtos.AppDTO
+	if opts.IsCIMD {
+		appDTO = dtos.AppDTO{ClientID: opts.AppClientID}
+	} else {
+		var appErr *exceptions.ServiceError
+		appDTO, appErr = s.GetAppByClientIDVersionAndAccountID(ctx, GetAppByClientIDVersionAndAccountIDOptions{
+			RequestID: opts.RequestID,
+			AccountID: opts.AccountID,
+			ClientID:  appClaims.ClientID,
+			Version:   appClaims.Version,
+		})
+		if appErr != nil {
+			if appErr.Code == exceptions.CodeNotFound {
+				logger.WarnContext(ctx, "App not found")
+				return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+			}
+
+			logger.ErrorContext(ctx, "Failed to get app by ID", "error", appErr)
+			return dtos.AuthDTO{}, appErr
 		}
 
-		logger.ErrorContext(ctx, "Failed to get app profile", "error", serviceErr)
-		return dtos.AuthDTO{}, serviceErr
+		if _, err := s.database.FindAppProfileByAppIDAndUserID(ctx, database.FindAppProfileByAppIDAndUserIDParams{
+			AppID:  appDTO.ID(),
+			UserID: userDTO.ID(),
+		}); err != nil {
+			serviceErr := exceptions.FromDBError(err)
+			if serviceErr.Code == exceptions.CodeNotFound {
+				logger.WarnContext(ctx, "App profile not found")
+				return dtos.AuthDTO{}, exceptions.NewUnauthorizedError()
+			}
+
+			logger.ErrorContext(ctx, "Failed to get app profile", "error", serviceErr)
+			return dtos.AuthDTO{}, serviceErr
+		}
 	}
 
 	// TODO: fix all user login logic
@@ -1261,4 +1276,94 @@ func (s *Services) ResetUserPassword(
 
 	logger.InfoContext(ctx, "User password reset successfully")
 	return dtos.NewMessageDTO(resetUserMessage), nil
+}
+
+type ImplicitOAuthAuthorizationOptions struct {
+	RequestID       string
+	AccountID       int64
+	AccountUsername string
+	BackendDomain   string
+	ClientID        string
+	RedirectURI     string
+	Nonce           string
+	UserClaims      tokens.UserAuthClaims
+	AppClaims       tokens.AppClaims
+}
+
+func (s *Services) ImplicitOAuthAuthorization(
+	ctx context.Context,
+	opts ImplicitOAuthAuthorizationOptions,
+) (string, *exceptions.ServiceError) {
+	logger := s.buildLogger(opts.RequestID, usersAuthLocation, "ImplicitOAuthAuthorization").With(
+		"clientId", opts.ClientID,
+		"accountId", opts.AccountID,
+	)
+	if opts.ClientID == "" || opts.ClientID != opts.AppClaims.ClientID || opts.Nonce == "" {
+		return "", exceptions.NewUnauthorizedError()
+	}
+
+	appDTO, serviceErr := s.GetAppByClientIDVersionAndAccountID(ctx, GetAppByClientIDVersionAndAccountIDOptions{
+		RequestID: opts.RequestID,
+		ClientID:  opts.ClientID,
+		Version:   opts.AppClaims.Version,
+		AccountID: opts.AccountID,
+	})
+	if serviceErr != nil {
+		return "", serviceErr
+	}
+	if !slices.Contains(appDTO.GrantTypes, database.GrantTypeImplicit) ||
+		!slices.Contains(appDTO.ResponseTypes, database.ResponseTypeIDToken) {
+		return "", exceptions.NewForbiddenError()
+	}
+	if !slices.Contains(appDTO.RedirectURIs, opts.RedirectURI) {
+		return "", exceptions.NewForbiddenError()
+	}
+
+	if _, serviceErr := s.GetUserByPublicIDAndVersion(ctx, GetUserByPublicIDAndVersionOptions{
+		RequestID: opts.RequestID,
+		PublicID:  opts.UserClaims.UserID,
+		Version:   opts.UserClaims.UserVersion,
+		AccountID: opts.AccountID,
+	}); serviceErr != nil {
+		return "", serviceErr
+	}
+
+	ttl := int64(appDTO.IDTokenTTL)
+	if ttl <= 0 {
+		ttl = s.jwt.GetAccessTTL()
+	}
+	token, err := tokens.CreateUserIDToken(tokens.UserIDTokenOptions{
+		Issuer:       fmt.Sprintf("https://%s.%s", opts.AccountUsername, utils.ProcessURL(opts.BackendDomain)),
+		ClientID:     appDTO.ClientID,
+		UserPublicID: opts.UserClaims.UserID,
+		Nonce:        opts.Nonce,
+		TTL:          time.Second * time.Duration(ttl),
+	})
+	if err != nil {
+		logger.ErrorContext(ctx, "Failed to create user ID token", "error", err)
+		return "", exceptions.NewInternalServerError()
+	}
+
+	signedToken, serviceErr := s.crypto.SignToken(ctx, crypto.SignTokenOptions{
+		RequestID: opts.RequestID,
+		Token:     token,
+		GetJWKfn: s.BuildGetEncryptedAccountJWKFn(ctx, BuildGetEncryptedAccountJWKFnOptions{
+			RequestID: opts.RequestID,
+			KeyType:   database.TokenKeyTypeIDToken,
+			AccountID: opts.AccountID,
+		}),
+		GetDecryptDEKfn: s.BuildGetDecAccountDEKFn(ctx, BuildGetDecAccountDEKFnOptions{
+			RequestID: opts.RequestID,
+			AccountID: opts.AccountID,
+		}),
+		GetEncryptDEKfn: s.BuildGetEncAccountDEKfn(ctx, BuildGetEncAccountDEKOptions{
+			RequestID: opts.RequestID,
+			AccountID: opts.AccountID,
+		}),
+		StoreFN: s.BuildUpdateJWKDEKFn(ctx, BuildUpdateJWKDEKFnOptions{RequestID: opts.RequestID}),
+	})
+	if serviceErr != nil {
+		return "", serviceErr
+	}
+	return signedToken, nil
 }

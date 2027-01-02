@@ -165,6 +165,36 @@ func (c *Controllers) AppAccessClaimsMiddleware(ctx fiber.Ctx) error {
 	return ctx.Next()
 }
 
+func (c *Controllers) AppAccessClaimsOptionalMiddleware(ctx fiber.Ctx) error {
+	requestID := getRequestID(ctx)
+	logger := c.buildLogger(requestID, middlewareLocation, "AppAccessClaimsOptionalMiddleware")
+
+	authHeader := ctx.Get("Authorization")
+	if authHeader == "" {
+		return ctx.Next()
+	}
+
+	_, accountID, serviceErr := getHostAccount(ctx)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidRequest)
+	}
+
+	appClaims, serviceErr := c.services.ProcessAppAuthHeader(
+		ctx.Context(),
+		services.ProcessAppAuthHeaderOptions{
+			RequestID:  requestID,
+			AuthHeader: authHeader,
+			AccountID:  accountID,
+		},
+	)
+	if serviceErr != nil {
+		return oauthErrorResponse(logger, ctx, exceptions.OAuthErrorInvalidToken)
+	}
+
+	ctx.Locals("app", appClaims)
+	return ctx.Next()
+}
+
 func (c *Controllers) DynamicRegistrationIATMiddleware(ctx fiber.Ctx) error {
 	requestID := getRequestID(ctx)
 	logger := c.buildLogger(requestID, middlewareLocation, "DynamicRegistrationIATMiddleware")

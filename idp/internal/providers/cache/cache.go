@@ -9,6 +9,7 @@ package cache
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	fiberRedis "github.com/gofiber/storage/redis/v3"
@@ -24,9 +25,17 @@ const (
 	sessionKeyByteLen int = 32
 )
 
+type KVStorage interface {
+	GetWithContext(ctx context.Context, key string) ([]byte, error)
+	SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error
+	DeleteWithContext(ctx context.Context, key string) error
+}
+
 type Cache struct {
 	logger             *slog.Logger
 	storage            *fiberRedis.Storage
+	testStorage        KVStorage
+	testNXMu           sync.Mutex
 	kekTTL             time.Duration
 	dekDecTTL          time.Duration
 	dekEncTTL          time.Duration
@@ -69,6 +78,77 @@ func NewCache(
 		oauthCodeTTL:       time.Duration(oauthCodeTTL) * time.Second,
 		oauthCodeSec:       oauthCodeTTL,
 	}
+}
+
+func NewCacheWithKV(
+	logger *slog.Logger,
+	storage KVStorage,
+	oauthStateTTL int64,
+	oauthCodeTTL int64,
+) *Cache {
+	return &Cache{
+		logger:        logger.With(utils.BaseLayer, logLayer),
+		testStorage:   storage,
+		oauthStateTTL: time.Duration(oauthStateTTL) * time.Second,
+		oauthCodeTTL:  time.Duration(oauthCodeTTL) * time.Second,
+		oauthCodeSec:  oauthCodeTTL,
+	}
+}
+
+func (c *Cache) kv() KVStorage {
+	if c.testStorage != nil {
+		return c.testStorage
+	}
+	return c.storage
+}
+
+func (c *Cache) setNX(ctx context.Context, key string, val []byte, exp time.Duration) (bool, error) {
+	if c.testStorage != nil {
+		if nx, ok := c.testStorage.(interface {
+			SetNXWithContext(ctx context.Context, key string, val []byte, exp time.Duration) (bool, error)
+		}); ok {
+			return nx.SetNXWithContext(ctx, key, val, exp)
+		}
+		c.testNXMu.Lock()
+		defer c.testNXMu.Unlock()
+		existing, err := c.testStorage.GetWithContext(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		if existing != nil {
+			return false, nil
+		}
+		if err := c.testStorage.SetWithContext(ctx, key, val, exp); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return c.storage.Conn().SetNX(ctx, key, val, exp).Result()
+}
+
+func (c *Cache) getDel(ctx context.Context, key string) ([]byte, error) {
+	if c.testStorage != nil {
+		if gd, ok := c.testStorage.(interface {
+			GetDelWithContext(ctx context.Context, key string) ([]byte, error)
+		}); ok {
+			return gd.GetDelWithContext(ctx, key)
+		}
+		c.testNXMu.Lock()
+		defer c.testNXMu.Unlock()
+		val, err := c.testStorage.GetWithContext(ctx, key)
+		if err != nil || val == nil {
+			return nil, err
+		}
+		if err := c.testStorage.DeleteWithContext(ctx, key); err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+	val, err := c.storage.Conn().GetDel(ctx, key).Bytes()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	return val, err
 }
 
 func (c *Cache) OAuthCodeTTL() int64 {

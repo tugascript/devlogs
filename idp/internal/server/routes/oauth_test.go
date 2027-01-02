@@ -63,3 +63,33 @@ func TestRegistrationUnsupportedMethods(t *testing.T) {
 		}
 	}
 }
+
+func TestOAuthAuthAndTokenRoutesRejectUnknownHosts(t *testing.T) {
+	ctrl := controllers.NewControllers(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, validator.New(), "example.com", "id.example.com", "session")
+	app := fiber.New()
+	NewRoutes(ctrl).OAuthRoutes(app)
+	base := paths.V1 + paths.AuthBase + paths.OAuthBase
+	for _, tc := range []struct{ method, path string }{
+		{"GET", paths.OAuthAuth},
+		{"POST", paths.OAuthToken},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			response, err := app.Test(httptest.NewRequest(tc.method, "https://untrusted.example"+base+tc.path, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != 404 {
+				t.Fatalf("unknown host: got %d", response.StatusCode)
+			}
+			response, err = app.Test(httptest.NewRequest(tc.method, "https://id.example.com"+base+tc.path, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode >= 500 || response.StatusCode == 404 {
+				t.Fatalf("base-host route not reached: got %d", response.StatusCode)
+			}
+		})
+	}
+}
