@@ -126,7 +126,7 @@ func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions
 	}
 
 	key := buildOAuthCodeKey(parts[0])
-	valByte, err := c.kv().GetWithContext(ctx, key)
+	valByte, err := c.getDel(ctx, key)
 	if err != nil {
 		logger.ErrorContext(ctx, "Error getting OAuth code", "error", err)
 		return OAuthCodeData{}, false, err
@@ -166,10 +166,6 @@ func (c *Cache) VerifyOAuthCode(ctx context.Context, opts VerifyOAuthCodeOptions
 	if !ok {
 		logger.DebugContext(ctx, "Invalid OAuth code")
 		return OAuthCodeData{}, false, nil
-	}
-	if err := c.kv().DeleteWithContext(ctx, key); err != nil {
-		logger.ErrorContext(ctx, "Error delete OAuth code", "error", err)
-		return OAuthCodeData{}, false, err
 	}
 
 	return data, true, nil

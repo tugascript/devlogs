@@ -126,6 +126,31 @@ func (c *Cache) setNX(ctx context.Context, key string, val []byte, exp time.Dura
 	return c.storage.Conn().SetNX(ctx, key, val, exp).Result()
 }
 
+func (c *Cache) getDel(ctx context.Context, key string) ([]byte, error) {
+	if c.testStorage != nil {
+		if gd, ok := c.testStorage.(interface {
+			GetDelWithContext(ctx context.Context, key string) ([]byte, error)
+		}); ok {
+			return gd.GetDelWithContext(ctx, key)
+		}
+		c.testNXMu.Lock()
+		defer c.testNXMu.Unlock()
+		val, err := c.testStorage.GetWithContext(ctx, key)
+		if err != nil || val == nil {
+			return nil, err
+		}
+		if err := c.testStorage.DeleteWithContext(ctx, key); err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+	val, err := c.storage.Conn().GetDel(ctx, key).Bytes()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	return val, err
+}
+
 func (c *Cache) OAuthCodeTTL() int64 {
 	return c.oauthCodeSec
 }

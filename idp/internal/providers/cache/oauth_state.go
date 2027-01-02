@@ -97,8 +97,7 @@ func (c *Cache) GetOAuthState(
 	})
 	logger.DebugContext(ctx, "Getting OAuth state...")
 	key := buildOAuthStateKey(opts.State)
-	valByte, err := c.kv().GetWithContext(ctx, key)
-
+	valByte, err := c.getDel(ctx, key)
 	if err != nil {
 		logger.ErrorContext(ctx, "Error verifying OAuth state", "error", err)
 		return OAuthStateData{}, false, err
@@ -111,10 +110,6 @@ func (c *Cache) GetOAuthState(
 	var data OAuthStateData
 	if err := json.Unmarshal(valByte, &data); err != nil {
 		logger.ErrorContext(ctx, "Error unmarshalling OAuth state data", "error", err)
-		return OAuthStateData{}, false, err
-	}
-	if err := c.kv().DeleteWithContext(ctx, key); err != nil {
-		logger.ErrorContext(ctx, "Error deleting OAuth state", "error", err)
 		return OAuthStateData{}, false, err
 	}
 

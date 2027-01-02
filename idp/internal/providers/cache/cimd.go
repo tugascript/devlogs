@@ -18,11 +18,28 @@ import (
 
 const (
 	cimdMetadataPrefix     = "oauth_cimd_metadata"
+	cimdNegativePrefix     = "oauth_cimd_neg"
 	cimdAssertionJTIPrefix = "oauth_cimd_jti"
 )
 
 func cimdMetadataCacheKey(clientID string) string {
 	return fmt.Sprintf("%s:%s", cimdMetadataPrefix, utils.Sha256HashHex(clientID))
+}
+
+func cimdNegativeCacheKey(clientID string) string {
+	return fmt.Sprintf("%s:%s", cimdNegativePrefix, utils.Sha256HashHex(clientID))
+}
+
+func (c *Cache) IsCIMDMetadataNegativelyCached(ctx context.Context, clientID string) (bool, error) {
+	data, err := c.kv().GetWithContext(ctx, cimdNegativeCacheKey(clientID))
+	return data != nil, err
+}
+
+func (c *Cache) SetCIMDMetadataNegativeCache(ctx context.Context, clientID string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return nil
+	}
+	return c.kv().SetWithContext(ctx, cimdNegativeCacheKey(clientID), []byte("1"), ttl)
 }
 
 func cimdAssertionJTICacheKey(clientID, jti string) string {

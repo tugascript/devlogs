@@ -121,41 +121,67 @@ func TestOAuthCodeBidirectionalIsolation(t *testing.T) {
 		return code
 	}
 
-	// User code must not verify on account endpoint or mismatched context, and stays intact until matched.
-	userCode := generate(t, GenerateOAuthCodeOptions{
-		RequestID:       "req-u",
-		Email:           "user@example.com",
-		Provider:        "google",
-		Challenge:       "chal-u",
-		AccountID:       10,
-		AccountUsername: "acme",
-		AppClientID:     "app-1",
-		AppVersion:      3,
-		RedirectURI:     "https://app.example/cb",
-		IsCIMD:          false,
-	})
+	// Each mismatched context attempt is rejected and atomically consumes the code (RFC 6749 §4.1.2).
+	newUserCode := func() string {
+		return generate(t, GenerateOAuthCodeOptions{
+			RequestID:       "req-u",
+			Email:           "user@example.com",
+			Provider:        "google",
+			Challenge:       "chal-u",
+			AccountID:       10,
+			AccountUsername: "acme",
+			AppClientID:     "app-1",
+			AppVersion:      3,
+			RedirectURI:     "https://app.example/cb",
+			IsCIMD:          false,
+		})
+	}
 
 	mismatches := []struct {
 		name string
-		opts VerifyOAuthCodeOptions
+		opts func(code string) VerifyOAuthCodeOptions
 	}{
-		{"account endpoint", VerifyOAuthCodeOptions{Code: userCode}},
-		{"wrong account id", VerifyOAuthCodeOptions{Code: userCode, AccountID: 99, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://app.example/cb"}},
-		{"wrong username", VerifyOAuthCodeOptions{Code: userCode, AccountID: 10, AccountUsername: "other", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://app.example/cb"}},
-		{"wrong client id", VerifyOAuthCodeOptions{Code: userCode, AccountID: 10, AccountUsername: "acme", AppClientID: "app-2", AppVersion: 3, RedirectURI: "https://app.example/cb"}},
-		{"wrong version", VerifyOAuthCodeOptions{Code: userCode, AccountID: 10, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 4, RedirectURI: "https://app.example/cb"}},
-		{"wrong redirect uri", VerifyOAuthCodeOptions{Code: userCode, AccountID: 10, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://evil.example/cb"}},
-		{"wrong isCIMD flag", VerifyOAuthCodeOptions{Code: userCode, AccountID: 10, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://app.example/cb", IsCIMD: true}},
+		{"account endpoint", func(code string) VerifyOAuthCodeOptions { return VerifyOAuthCodeOptions{Code: code} }},
+		{"wrong account id", func(code string) VerifyOAuthCodeOptions {
+			return VerifyOAuthCodeOptions{Code: code, AccountID: 99, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://app.example/cb"}
+		}},
+		{"wrong username", func(code string) VerifyOAuthCodeOptions {
+			return VerifyOAuthCodeOptions{Code: code, AccountID: 10, AccountUsername: "other", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://app.example/cb"}
+		}},
+		{"wrong client id", func(code string) VerifyOAuthCodeOptions {
+			return VerifyOAuthCodeOptions{Code: code, AccountID: 10, AccountUsername: "acme", AppClientID: "app-2", AppVersion: 3, RedirectURI: "https://app.example/cb"}
+		}},
+		{"wrong version", func(code string) VerifyOAuthCodeOptions {
+			return VerifyOAuthCodeOptions{Code: code, AccountID: 10, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 4, RedirectURI: "https://app.example/cb"}
+		}},
+		{"wrong redirect uri", func(code string) VerifyOAuthCodeOptions {
+			return VerifyOAuthCodeOptions{Code: code, AccountID: 10, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://evil.example/cb"}
+		}},
+		{"wrong isCIMD flag", func(code string) VerifyOAuthCodeOptions {
+			return VerifyOAuthCodeOptions{Code: code, AccountID: 10, AccountUsername: "acme", AppClientID: "app-1", AppVersion: 3, RedirectURI: "https://app.example/cb", IsCIMD: true}
+		}},
 	}
 	for _, mm := range mismatches {
-		if _, ok, err := c.VerifyOAuthCode(ctx, mm.opts); ok || err != nil {
+		code := newUserCode()
+		if _, ok, err := c.VerifyOAuthCode(ctx, mm.opts(code)); ok || err != nil {
 			t.Fatalf("%s: expected mismatch rejection, got ok=%v err=%v", mm.name, ok, err)
+		}
+		if _, ok, err := c.VerifyOAuthCode(ctx, VerifyOAuthCodeOptions{
+			Code:            code,
+			AccountID:       10,
+			AccountUsername: "acme",
+			AppClientID:     "app-1",
+			AppVersion:      3,
+			RedirectURI:     "https://app.example/cb",
+			IsCIMD:          false,
+		}); ok || err != nil {
+			t.Fatalf("%s: expected mismatched code to be atomically consumed, got ok=%v err=%v", mm.name, ok, err)
 		}
 	}
 
 	// Exact match succeeds once and deletes the code.
 	exactUser := VerifyOAuthCodeOptions{
-		Code:            userCode,
+		Code:            newUserCode(),
 		AccountID:       10,
 		AccountUsername: "acme",
 		AppClientID:     "app-1",
@@ -170,15 +196,17 @@ func TestOAuthCodeBidirectionalIsolation(t *testing.T) {
 		t.Fatalf("expected replayed user code to fail: ok=%v err=%v", ok, err)
 	}
 
-	// Account code must not verify on user or CIMD endpoints.
-	accountCode := generate(t, GenerateOAuthCodeOptions{
-		RequestID: "req-a",
-		Email:     "owner@example.com",
-		Provider:  "github",
-		Challenge: "chal-a",
-	})
+	// Account code must not verify on user or CIMD endpoints (each mismatch burns the code).
+	newAccountCode := func() string {
+		return generate(t, GenerateOAuthCodeOptions{
+			RequestID: "req-a",
+			Email:     "owner@example.com",
+			Provider:  "github",
+			Challenge: "chal-a",
+		})
+	}
 	if _, ok, err := c.VerifyOAuthCode(ctx, VerifyOAuthCodeOptions{
-		Code:            accountCode,
+		Code:            newAccountCode(),
 		AccountID:       10,
 		AccountUsername: "acme",
 		AppClientID:     "app-1",
@@ -187,7 +215,7 @@ func TestOAuthCodeBidirectionalIsolation(t *testing.T) {
 		t.Fatalf("account code accepted on user endpoint: ok=%v err=%v", ok, err)
 	}
 	if _, ok, err := c.VerifyOAuthCode(ctx, VerifyOAuthCodeOptions{
-		Code:            accountCode,
+		Code:            newAccountCode(),
 		AccountID:       10,
 		AccountUsername: "acme",
 		AppClientID:     "https://client.example/oauth/client.json",
@@ -196,7 +224,7 @@ func TestOAuthCodeBidirectionalIsolation(t *testing.T) {
 	}); ok || err != nil {
 		t.Fatalf("account code accepted on CIMD endpoint: ok=%v err=%v", ok, err)
 	}
-	if got, ok, err := c.VerifyOAuthCode(ctx, VerifyOAuthCodeOptions{Code: accountCode}); err != nil || !ok || got.Email != "owner@example.com" {
+	if got, ok, err := c.VerifyOAuthCode(ctx, VerifyOAuthCodeOptions{Code: newAccountCode()}); err != nil || !ok || got.Email != "owner@example.com" {
 		t.Fatalf("exact account match failed: got=%+v ok=%v err=%v", got, ok, err)
 	}
 
@@ -251,6 +279,124 @@ func TestCIMDMetadataCache(t *testing.T) {
 	got, err := c.GetCIMDMetadata(ctx, clientID)
 	if err != nil || got == nil || got.ClientName != meta.ClientName {
 		t.Fatalf("expected cache hit: got=%+v err=%v", got, err)
+	}
+
+	negClientID := "https://bad.example/oauth/client.json"
+	if neg, err := c.IsCIMDMetadataNegativelyCached(ctx, negClientID); err != nil || neg {
+		t.Fatalf("expected negative cache miss: neg=%v err=%v", neg, err)
+	}
+	if err := c.SetCIMDMetadataNegativeCache(ctx, negClientID, 0); err != nil {
+		t.Fatalf("SetCIMDMetadataNegativeCache(0) failed: %v", err)
+	}
+	if neg, err := c.IsCIMDMetadataNegativelyCached(ctx, negClientID); err != nil || neg {
+		t.Fatalf("expected ttl<=0 not to negatively cache: neg=%v err=%v", neg, err)
+	}
+	if err := c.SetCIMDMetadataNegativeCache(ctx, negClientID, 30*time.Second); err != nil {
+		t.Fatalf("SetCIMDMetadataNegativeCache failed: %v", err)
+	}
+	if neg, err := c.IsCIMDMetadataNegativelyCached(ctx, negClientID); err != nil || !neg {
+		t.Fatalf("expected negative cache hit: neg=%v err=%v", neg, err)
+	}
+}
+
+func TestGetOAuthStateConcurrent(t *testing.T) {
+	ctx := context.Background()
+	c, _ := newTestCache()
+	if err := c.SaveOAuthStateData(ctx, SaveOAuthStateDataOptions{
+		RequestID:    "req-race",
+		State:        "state-race",
+		Provider:     "google",
+		RequestState: "client-state",
+		Challenge:    "chal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var won, lost atomic.Int32
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, ok, err := c.GetOAuthState(ctx, GetOAuthStateOptions{RequestID: "req-race", State: "state-race"})
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+			if ok {
+				won.Add(1)
+			} else {
+				lost.Add(1)
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	if won.Load() != 1 || lost.Load() != workers-1 {
+		t.Fatalf("expected 1 winner and %d losers, got won=%d lost=%d", workers-1, won.Load(), lost.Load())
+	}
+}
+
+func TestVerifyOAuthCodeConcurrent(t *testing.T) {
+	ctx := context.Background()
+	c, _ := newTestCache()
+	code, err := c.GenerateOAuthCode(ctx, GenerateOAuthCodeOptions{
+		RequestID:       "req-race",
+		Email:           "race@example.com",
+		Provider:        "google",
+		Challenge:       "chal",
+		AccountID:       1,
+		AccountUsername: "acme",
+		AppClientID:     "https://client.example/oauth/client.json",
+		RedirectURI:     "https://client.example/cb",
+		IsCIMD:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var won, lost atomic.Int32
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, ok, err := c.VerifyOAuthCode(ctx, VerifyOAuthCodeOptions{
+				RequestID:       "req-race",
+				Code:            code,
+				AccountID:       1,
+				AccountUsername: "acme",
+				AppClientID:     "https://client.example/oauth/client.json",
+				RedirectURI:     "https://client.example/cb",
+				IsCIMD:          true,
+			})
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+			if ok {
+				won.Add(1)
+			} else {
+				lost.Add(1)
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	if won.Load() != 1 || lost.Load() != workers-1 {
+		t.Fatalf("expected 1 winner and %d losers, got won=%d lost=%d", workers-1, won.Load(), lost.Load())
 	}
 }
 
