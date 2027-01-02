@@ -39,10 +39,12 @@ const (
 	cimdMaxJWKSKeys           = 16
 	cimdMaxUnindexedVerifyKey = 4
 	cimdMaxDialAttempts       = 4
+	cimdMaxConcurrentFetches  = 16
 	cimdFetchTimeout          = 5 * time.Second
 	cimdDialAttemptTimeout    = 1500 * time.Millisecond
 	cimdDefaultCacheTTL       = 5 * time.Minute
-	cimdMaxCacheTTL           = time.Hour
+	cimdMaxCacheTTL           = 15 * time.Minute
+	cimdNegativeCacheTTL      = 30 * time.Second
 
 	clientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 )
@@ -85,9 +87,8 @@ var (
 	cimdPrivateJWKFields = map[string]struct{}{
 		"d": {}, "p": {}, "q": {}, "dp": {}, "dq": {}, "qi": {}, "oth": {}, "k": {},
 	}
-	cimdDangerousRedirectSchemes = map[string]struct{}{
-		"javascript": {}, "data": {}, "vbscript": {}, "file": {}, "blob": {}, "about": {},
-	}
+
+	defaultCIMDFetchSem = make(chan struct{}, cimdMaxConcurrentFetches)
 
 	defaultCIMDHTTPClient = &http.Client{
 		Transport: &http.Transport{
@@ -139,7 +140,10 @@ func (g *cimdFlightGroup) do(
 		case <-call.done:
 			return call.val, call.err
 		case <-ctx.Done():
-			return CIMDClientMetadata{}, exceptions.NewInternalServerError()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return CIMDClientMetadata{}, exceptions.NewError(exceptions.CodeInternalServerError, "Timed out resolving client metadata")
+			}
+			return CIMDClientMetadata{}, exceptions.NewValidationError("Client metadata request canceled")
 		}
 	}
 	if g.calls == nil {
@@ -169,8 +173,8 @@ func isCIMDClientIDCandidate(clientID string) bool {
 }
 
 // ResolveCIMDClient resolves a CIMD client ID, using the shared cache for
-// successful documents only. Callers must first give registered client IDs
-// precedence, since CIMD is the fallback registration mechanism.
+// successful documents and short negative caching for failures. Callers must
+// first give registered client IDs precedence, since CIMD is the fallback.
 func (s *Services) ResolveCIMDClient(ctx context.Context, opts ResolveCIMDClientOptions) (CIMDClientMetadata, *exceptions.ServiceError) {
 	logger := s.buildLogger(opts.RequestID, cimdLocation, "ResolveCIMDClient")
 	if !isCIMDClientIDCandidate(opts.ClientID) {
@@ -180,9 +184,10 @@ func (s *Services) ResolveCIMDClient(ctx context.Context, opts ResolveCIMDClient
 		logger.WarnContext(ctx, "Failed to parse CIMD URL", "error", err)
 		return CIMDClientMetadata{}, exceptions.NewValidationError("Invalid CIMD client_id")
 	}
+	clientIDHash := utils.Sha256HashHex(opts.ClientID)[:16]
 	metadata, err := s.cache.GetCIMDMetadata(ctx, opts.ClientID)
 	if err != nil {
-		logger.ErrorContext(ctx, "failed to get CIMD metadata from cache", "clientID", opts.ClientID, "error", err)
+		logger.ErrorContext(ctx, "failed to get CIMD metadata from cache", "clientIDHash", clientIDHash, "error", err)
 		return CIMDClientMetadata{}, exceptions.NewInternalServerError()
 	}
 	if metadata != nil {
@@ -191,16 +196,30 @@ func (s *Services) ResolveCIMDClient(ctx context.Context, opts ResolveCIMDClient
 		}
 		return *metadata, nil
 	}
+	if neg, negErr := s.cache.IsCIMDMetadataNegativelyCached(ctx, opts.ClientID); negErr != nil {
+		logger.WarnContext(ctx, "failed to check CIMD negative cache", "clientIDHash", clientIDHash, "error", negErr)
+	} else if neg {
+		return CIMDClientMetadata{}, exceptions.NewValidationError("Unable to resolve client metadata")
+	}
 
 	return s.cimdFlights.do(ctx, opts.ClientID, func(fetchCtx context.Context) (CIMDClientMetadata, *exceptions.ServiceError) {
+		select {
+		case defaultCIMDFetchSem <- struct{}{}:
+			defer func() { <-defaultCIMDFetchSem }()
+		case <-fetchCtx.Done():
+			return CIMDClientMetadata{}, exceptions.NewError(exceptions.CodeInternalServerError, "Timed out waiting to resolve client metadata")
+		}
+
 		result, fetchErr := fetchCIMDClientMetadata(fetchCtx, opts.ClientID, defaultCIMDHTTPClient)
 		if fetchErr != nil {
-			logger.ErrorContext(fetchCtx, "failed to fetch CIMD client metadata", "clientID", opts.ClientID, "error", fetchErr)
+			logger.ErrorContext(fetchCtx, "failed to fetch CIMD client metadata", "clientIDHash", clientIDHash, "error", fetchErr)
+			if negErr := s.cache.SetCIMDMetadataNegativeCache(fetchCtx, opts.ClientID, cimdNegativeCacheTTL); negErr != nil {
+				logger.WarnContext(fetchCtx, "failed to set CIMD negative cache", "clientIDHash", clientIDHash, "error", negErr)
+			}
 			return CIMDClientMetadata{}, exceptions.NewValidationError("Unable to resolve client metadata")
 		}
 		if setErr := s.cache.SetCIMDMetadata(fetchCtx, opts.ClientID, result.Metadata, result.CacheTTL); setErr != nil {
-			logger.ErrorContext(fetchCtx, "failed to set CIMD metadata in cache", "clientID", opts.ClientID, "error", setErr)
-			return CIMDClientMetadata{}, exceptions.NewInternalServerError()
+			logger.WarnContext(fetchCtx, "failed to cache CIMD metadata; returning fetched document", "clientIDHash", clientIDHash, "error", setErr)
 		}
 		return result.Metadata, nil
 	})
@@ -339,11 +358,40 @@ func isValidCIMDRedirectURI(redirectURI string) bool {
 		ip, err := netip.ParseAddr(host)
 		return err == nil && ip.Unmap().IsLoopback()
 	default:
-		if _, blocked := cimdDangerousRedirectSchemes[scheme]; blocked {
-			return false
-		}
+		// isValidReverseDomainScheme requires at least two dot-separated labels,
+		// which also rejects single-word schemes like javascript/data/file/vbscript.
 		return isValidReverseDomainScheme(scheme)
 	}
+}
+
+func cimdRedirectURIMatches(registeredURIs []string, requested string) bool {
+	if slices.Contains(registeredURIs, requested) {
+		return true
+	}
+	reqURL, err := url.Parse(requested)
+	if err != nil || !strings.EqualFold(reqURL.Scheme, "http") || reqURL.User != nil || reqURL.Fragment != "" {
+		return false
+	}
+	reqIP, err := netip.ParseAddr(reqURL.Hostname())
+	if err != nil || !reqIP.Unmap().IsLoopback() {
+		return false
+	}
+	reqIP = reqIP.Unmap()
+	for _, registered := range registeredURIs {
+		regURL, err := url.Parse(registered)
+		if err != nil || !strings.EqualFold(regURL.Scheme, "http") || regURL.User != nil || regURL.Fragment != "" {
+			continue
+		}
+		regIP, err := netip.ParseAddr(regURL.Hostname())
+		if err != nil || !regIP.Unmap().IsLoopback() || regIP.Unmap() != reqIP {
+			continue
+		}
+		// RFC 8252 §7.3: loopback IP redirect URIs match regardless of port.
+		if regURL.Path == reqURL.Path && regURL.RawQuery == reqURL.RawQuery {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCIMDMetadata(clientID string, metadata CIMDClientMetadata) error {
@@ -361,18 +409,11 @@ func validateCIMDMetadata(clientID string, metadata CIMDClientMetadata) error {
 	if slices.Contains(metadata.GrantTypes, "authorization_code") && len(metadata.RedirectURIs) == 0 {
 		return fmt.Errorf("%w: redirect_uris required for authorization_code", errInvalidCIMD)
 	}
-	method := metadata.TokenEndpointAuthMethod
-	if method == "" {
-		return fmt.Errorf("%w: token_endpoint_auth_method is required", errInvalidCIMD)
-	}
-	switch method {
+	switch metadata.TokenEndpointAuthMethod {
 	case "none":
 	case "private_key_jwt":
-		if len(metadata.JWKS) == 0 && metadata.JWKSURI == "" {
-			return fmt.Errorf("%w: private_key_jwt requires jwks or jwks_uri", errInvalidCIMD)
-		}
-		if len(metadata.JWKS) != 0 && metadata.JWKSURI != "" {
-			return fmt.Errorf("%w: jwks and jwks_uri are mutually exclusive", errInvalidCIMD)
+		if (len(metadata.JWKS) == 0) == (metadata.JWKSURI == "") {
+			return fmt.Errorf("%w: private_key_jwt requires exactly one of jwks or jwks_uri", errInvalidCIMD)
 		}
 		if metadata.JWKSURI != "" {
 			if _, err := parseCIMDURL(metadata.JWKSURI); err != nil {
@@ -394,6 +435,14 @@ func validateCIMDMetadata(clientID string, metadata CIMDClientMetadata) error {
 	return nil
 }
 
+func parseCIMDJWKS(raw json.RawMessage) (utils.JWKSet, bool) {
+	var set utils.JWKSet
+	if json.Unmarshal(raw, &set) != nil || len(set.Keys) == 0 || len(set.Keys) > cimdMaxJWKSKeys || set.Validate() != nil {
+		return utils.JWKSet{}, false
+	}
+	return set, true
+}
+
 func validPublicJWKS(raw json.RawMessage) bool {
 	var rawSet struct {
 		Keys []map[string]json.RawMessage `json:"keys"`
@@ -409,8 +458,8 @@ func validPublicJWKS(raw json.RawMessage) bool {
 		}
 	}
 
-	var set utils.JWKSet
-	if json.Unmarshal(raw, &set) != nil || len(set.Keys) == 0 || len(set.Keys) > cimdMaxJWKSKeys || set.Validate() != nil {
+	set, ok := parseCIMDJWKS(raw)
+	if !ok {
 		return false
 	}
 	for _, key := range set.Keys {
@@ -428,7 +477,7 @@ func validateCIMDAuthorizationRequest(metadata CIMDClientMetadata, redirectURI s
 	if len(metadata.ResponseTypes) > 0 && !slices.Contains(metadata.ResponseTypes, "code") {
 		return exceptions.NewForbiddenError()
 	}
-	if redirectURI == "" || !slices.Contains(metadata.RedirectURIs, redirectURI) {
+	if redirectURI == "" || !cimdRedirectURIMatches(metadata.RedirectURIs, redirectURI) {
 		return exceptions.NewError(exceptions.OAuthErrorInvalidRedirectURI, "Invalid redirect_uri")
 	}
 	return nil
@@ -513,8 +562,8 @@ func verifyCIMDTokenAuth(metadata CIMDClientMetadata, opts verifyCIMDTokenAuthOp
 		}
 		kid, _ := unverified.Header["kid"].(string)
 
-		var set utils.JWKSet
-		if json.Unmarshal(metadata.JWKS, &set) != nil || len(set.Keys) == 0 || len(set.Keys) > cimdMaxJWKSKeys || set.Validate() != nil {
+		set, ok := parseCIMDJWKS(metadata.JWKS)
+		if !ok {
 			return "", 0, exceptions.NewUnauthorizedError()
 		}
 

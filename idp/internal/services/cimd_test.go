@@ -31,6 +31,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/tugascript/devlogs/idp/internal/exceptions"
+	"github.com/tugascript/devlogs/idp/internal/providers/cache"
 	"github.com/tugascript/devlogs/idp/internal/utils"
 )
 
@@ -396,6 +397,87 @@ func TestValidateCIMDAuthorizationRequest(t *testing.T) {
 	if err := validateCIMDAuthorizationRequest(noResp, base.RedirectURIs[0]); err == nil || err.Code != exceptions.CodeForbidden {
 		t.Fatalf("expected forbidden for missing code response_type, got %+v", err)
 	}
+
+	// RFC 8252 §7.3 loopback IP port variance.
+	if err := validateCIMDAuthorizationRequest(base, "http://127.0.0.1:49152/callback"); err != nil {
+		t.Fatalf("expected IPv4 loopback port variance to match, got %+v", err)
+	}
+	if err := validateCIMDAuthorizationRequest(base, "http://127.0.0.1:49152/other"); err == nil || err.Code != exceptions.OAuthErrorInvalidRedirectURI {
+		t.Fatalf("expected different loopback path to fail, got %+v", err)
+	}
+	if err := validateCIMDAuthorizationRequest(base, "http://[::1]:49152/callback"); err == nil || err.Code != exceptions.OAuthErrorInvalidRedirectURI {
+		t.Fatalf("expected mismatched IPv4/IPv6 loopback family to fail, got %+v", err)
+	}
+	v6Base := base
+	v6Base.RedirectURIs = []string{"http://[::1]/callback"}
+	if err := validateCIMDAuthorizationRequest(v6Base, "http://[::1]:54321/callback"); err != nil {
+		t.Fatalf("expected IPv6 loopback port variance to match, got %+v", err)
+	}
+	httpsBase := base
+	httpsBase.RedirectURIs = []string{"https://app.example:8443/callback"}
+	if err := validateCIMDAuthorizationRequest(httpsBase, "https://app.example:9443/callback"); err == nil || err.Code != exceptions.OAuthErrorInvalidRedirectURI {
+		t.Fatalf("expected non-loopback https port variance to fail, got %+v", err)
+	}
+}
+
+type failingSetKV struct {
+	serviceTestKV
+	setErr error
+}
+
+func (f *failingSetKV) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	if f.setErr != nil {
+		return f.setErr
+	}
+	return f.serviceTestKV.SetWithContext(ctx, key, val, exp)
+}
+
+func TestResolveCIMDClientNegativeCacheAndCacheWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("negative cache skips outbound fetch", func(t *testing.T) {
+		kv := &serviceTestKV{values: map[string][]byte{}}
+		c := cache.NewCacheWithKV(logger, kv, 60, 30)
+		clientID := "https://neg.example/oauth/client.json"
+		if err := c.SetCIMDMetadataNegativeCache(ctx, clientID, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		prev := defaultCIMDHTTPClient
+		defaultCIMDHTTPClient = &http.Client{Transport: cimdRoundTripper(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("should not fetch")
+		})}
+		t.Cleanup(func() { defaultCIMDHTTPClient = prev })
+
+		svc := &Services{logger: logger, cache: c}
+		_, svcErr := svc.ResolveCIMDClient(ctx, ResolveCIMDClientOptions{ClientID: clientID})
+		if svcErr == nil || svcErr.Code != exceptions.CodeValidation {
+			t.Fatalf("expected validation error from negative cache, got %+v", svcErr)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 outbound calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("cache write failure still returns fetched metadata", func(t *testing.T) {
+		kv := &failingSetKV{serviceTestKV: serviceTestKV{values: map[string][]byte{}}, setErr: errors.New("redis down")}
+		c := cache.NewCacheWithKV(logger, kv, 60, 30)
+		clientID := "https://write-fail.example/oauth/client.json"
+		prev := defaultCIMDHTTPClient
+		defaultCIMDHTTPClient = cimdTestHTTPClient(http.StatusOK, "application/json", "max-age=60", validCIMDJSON(clientID))
+		t.Cleanup(func() { defaultCIMDHTTPClient = prev })
+
+		svc := &Services{logger: logger, cache: c}
+		got, svcErr := svc.ResolveCIMDClient(ctx, ResolveCIMDClientOptions{ClientID: clientID})
+		if svcErr != nil {
+			t.Fatalf("expected fetched metadata despite cache write error, got %+v", svcErr)
+		}
+		if got.ClientID != clientID {
+			t.Fatalf("unexpected metadata: %+v", got)
+		}
+	})
 }
 
 func TestRS256JWKValidate(t *testing.T) {
